@@ -246,7 +246,12 @@ classified cause to the job summary; with the channel or token unset that is
 all it does. Never a DM, and every delivery step (download, classify, lookup,
 send, marker, save) is `continue-on-error`. The `workflows_ref` guard and the
 assets checkout are not, so a bad pin still fails the job. Within the chosen
-class a dated window beats the month fallback, earliest date first.
+class a dated window beats the month fallback, earliest date first. The
+alertable classes and the cause wording are loaded from
+[`cell-error.py`](cell-error.py) — the writer of those fields, as the other
+readers load it — so the alert and the artifact cannot drift apart; a module
+that will not load falls back to the same literals rather than taking the
+alert down.
 
 Limits, stated plainly:
 

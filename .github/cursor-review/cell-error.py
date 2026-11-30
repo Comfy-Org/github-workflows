@@ -95,6 +95,11 @@ PREFIX = {
 # Only these carry a reset time worth reporting.
 RESET_CLASSES = ("usage_limit", "billing")
 
+# The classes limit-alert.py pages an operator for, in its precedence order
+# (first wins). Its own constant, not RESET_CLASSES: what carries a reset and
+# who gets paged are separate decisions, and this order means something.
+ALERT_CLASSES = ("usage_limit", "billing")
+
 MAX_ERROR = 300
 MAX_READ = 256 * 1024
 MAX_REDACT = 4096
