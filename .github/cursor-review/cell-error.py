@@ -157,13 +157,17 @@ _REDACTIONS = (
     (
         re.compile(
             r"\b(organi[sz]ation|org|team|workspace)((?:[ _-]?(?:id|name))?\s*[:=]\s*)"
-            r"(?:(['\"])[^'\"]{1,80}\3|\S+)",
+            # Each quote kind may hold the OTHER: `"Acme's Project"` is one value.
+            r"(?:\"[^\"]{1,80}\"|'[^']{1,80}'|\S+)",
             re.I,
         ),
         r"\1\2<redacted>",
     ),
     (
-        re.compile(r"\b(organi[sz]ation|org|team|workspace)\s+(['\"])[^'\"]{1,80}\2", re.I),
+        re.compile(
+            r"\b(organi[sz]ation|org|team|workspace)\s+(?:\"[^\"]{1,80}\"|'[^']{1,80}')",
+            re.I,
+        ),
         r"\1 <redacted>",
     ),
     (re.compile(r"\borg-[A-Za-z0-9]{6,}"), "<redacted>"),

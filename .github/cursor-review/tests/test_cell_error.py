@@ -374,6 +374,20 @@ class SanitizeTest(CellCase):
         self.assertNotIn("Acme", error)
         self.assertNotIn("StealthProject", error)
 
+    def test_a_quoted_organization_name_holding_the_other_quote_is_redacted_whole(self):
+        for line in (
+            "ActionRequiredError: usage limit reached; organization: \"Acme's StealthProject\"\n",
+            "ActionRequiredError: usage limit reached; org_name='Acme \"Stealth\" Project'\n",
+            "ActionRequiredError: usage limit reached for organization \"Acme's StealthProject\"\n",
+        ):
+            with self.subTest(line=line):
+                cell = self.cell(stderr=line)
+                cell.run()
+                error = cell.record()["error"]
+                self.assertNotIn("Acme", error)
+                self.assertNotIn("Stealth", error)
+                self.assertNotIn("Project", error)
+
     def test_a_window_of_the_cursor_key_withholds_the_excerpt(self):
         key = "crsrABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
         line = f"AuthenticationError: 401 rejected {key[5:25]}\n"
