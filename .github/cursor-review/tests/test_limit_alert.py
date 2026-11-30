@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests for limit-alert.py, the one-per-event Cursor usage-limit / billing alert.
 
-Pins four properties: the dedup key is a pure function of class + reset window;
+Pins five properties: the alertable classes and their wording are
+cell-error.py's own, so the alert and the artifact cannot drift apart; the
+dedup key is a pure function of class + reset window;
 the job's restore → send → save sequence sends once per window (simulated here
 with an in-memory cache, since `actions/cache` only exists on a runner); an
 unconfigured target exits 0 with the cause in the job summary; and nothing a
@@ -28,6 +30,13 @@ SCRIPT = os.path.normpath(os.path.join(HERE, "..", "limit-alert.py"))
 SPEC = importlib.util.spec_from_file_location("limit_alert", SCRIPT)
 limit_alert = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(limit_alert)
+
+# cell-error.py, the writer of the fields read here, for pinning the shared
+# vocabulary against its source.
+_CE_SPEC = importlib.util.spec_from_file_location(
+    "cell_error_limit_test", os.path.normpath(os.path.join(HERE, "..", "cell-error.py")))
+CE = importlib.util.module_from_spec(_CE_SPEC)
+_CE_SPEC.loader.exec_module(CE)
 
 WORKFLOW = os.path.normpath(os.path.join(HERE, "..", "..", "workflows", "cursor-review.yml"))
 
@@ -174,6 +183,29 @@ class DedupKeyTest(unittest.TestCase):
         # (about 64 dates + the month per class, see the TRUST docstring).
         self.assertEqual(limit_alert.reset_window("2031-01-01T00:00Z", NOW), "2026-11")
         self.assertEqual(limit_alert.reset_window("2020-01-01T00:00Z", NOW), "2026-11")
+
+
+class VocabularyTest(unittest.TestCase):
+    """The alert speaks cell-error.py's vocabulary, not a copy of it."""
+
+    def test_classes_and_wording_come_from_the_writer(self):
+        self.assertEqual(limit_alert.ALERT_CLASSES, tuple(CE.RESET_CLASSES))
+        self.assertEqual(limit_alert.CAUSE, {kind: CE.PREFIX[kind] for kind in CE.RESET_CLASSES})
+
+    def test_the_fallback_literals_say_the_same_thing(self):
+        # The degrade path (cell-error.py will not load) must not drift either.
+        self.assertEqual(limit_alert._FALLBACK_CLASSES, tuple(CE.RESET_CLASSES))
+        self.assertEqual(limit_alert._FALLBACK_CAUSE, {kind: CE.PREFIX[kind] for kind in CE.RESET_CLASSES})
+
+    def test_an_unloadable_writer_degrades_to_the_literals(self):
+        self.assertEqual(limit_alert._vocabulary(None),
+                         (limit_alert._FALLBACK_CLASSES, limit_alert._FALLBACK_CAUSE))
+
+    def test_every_reset_the_writer_emits_still_parses_here(self):
+        first_of_month = CE.reset_hint("Your limit resets on the 1st of the month", NOW)
+        iso = CE.reset_hint("Rate limit; resets at 2026-12-03T10:00:00Z", NOW)
+        self.assertEqual(limit_alert.reset_window(first_of_month, NOW), "2026-12-01")
+        self.assertEqual(limit_alert.reset_window(iso, NOW), "2026-12-03")
 
 
 class DedupSequenceTest(unittest.TestCase):

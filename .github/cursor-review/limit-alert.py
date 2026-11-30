@@ -5,7 +5,9 @@ A shared Cursor team-account cap fails EVERY panel cell on EVERY PR until it
 resets, and the only people told were the PR authors, one DM each, who cannot
 lift it. cell-error.py now writes `error_class` / `error_reset` into a Cursor
 cell's findings artifact; this reads those artifacts in the `limit-alert` job
-and tells an operator ONCE per event.
+and tells an operator ONCE per event. The alertable classes and their wording
+are cell-error.py's own, loaded by path as the other readers load it, so the
+alert and the artifact cannot drift apart.
 
 TWO MODES.
 
@@ -63,6 +65,7 @@ Usage:
 
 import argparse
 import datetime
+import importlib.util
 import json
 import os
 import re
@@ -70,11 +73,48 @@ import stat
 import sys
 import urllib.request
 
-ALERT_CLASSES = ("usage_limit", "billing")
-CAUSE = {
+# What the vocabulary was before cell-error.py owned it here; used ONLY when
+# that module will not load. A diagnostic job never dies on an import.
+_FALLBACK_CLASSES = ("usage_limit", "billing")
+_FALLBACK_CAUSE = {
     "usage_limit": "Cursor usage limit reached",
     "billing": "Cursor billing error",
 }
+
+
+def _load_cell_error():
+    """cell-error.py, the WRITER of `error_class` / `error_reset`, loaded by
+    path (the file name has a hyphen) — or None, and the literals above stand
+    in."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cell-error.py")
+        spec = importlib.util.spec_from_file_location("cell_error", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception as e:  # noqa: BLE001 — never a traceback, see the docstring
+        print(f"Could not load cell-error.py; alerting on the built-in classes: {e}", file=sys.stderr)
+        return None
+
+
+def _vocabulary(module):
+    """(classes, cause) as cell-error.py spells them, else the fallback pair.
+
+    Both halves come from the same place or neither does, so the alert can
+    never name a class the artifact does not write. Order is the writer's —
+    ``pick`` reads it as the precedence, usage_limit before billing.
+    """
+    try:
+        classes = tuple(module.RESET_CLASSES)
+        cause = {kind: module.PREFIX[kind] for kind in classes}
+    except Exception:  # noqa: BLE001 — see `_load_cell_error`
+        return _FALLBACK_CLASSES, dict(_FALLBACK_CAUSE)
+    if not classes or not all(isinstance(kind, str) and isinstance(cause[kind], str) for kind in classes):
+        return _FALLBACK_CLASSES, dict(_FALLBACK_CAUSE)
+    return classes, cause
+
+
+ALERT_CLASSES, CAUSE = _vocabulary(_load_cell_error())
 KEY_PREFIX = "cursor-review-limit-alert"
 MAX_FINDINGS = 8 * 1024 * 1024
 MAX_CELLS = 64
@@ -91,8 +131,10 @@ _MONTHS = {
         start=1,
     )
 }
-# cell-error.py's two reset shapes, anchored. `[0-9]`, not `\d`: `\d` matches
-# any Unicode digit.
+# cell-error.py's two reset shapes, anchored, and deliberately more tolerant
+# than the writer (any day of the month, not just the 1st); the tests pin that
+# every shape `reset_hint` writes still parses here. `[0-9]`, not `\d`: `\d`
+# matches any Unicode digit.
 _ISO_DATE = re.compile(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})(?:[T ]|$)")
 _MONTH_DAY = re.compile(r"^([A-Z][a-z]{2}) ([0-9]{1,2}) UTC$")
 # What a window may look like once rendered: `YYYY-MM` or `YYYY-MM-DD`.
