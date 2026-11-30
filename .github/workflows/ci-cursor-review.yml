@@ -33,10 +33,10 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: Comfy-Org/github-workflows/.github/workflows/cursor-review.yml@ddb926a3bf4398724bedf950af689d0415be4f66 # github-workflows main (ddb926a)
+    uses: Comfy-Org/github-workflows/.github/workflows/cursor-review.yml@8a444c56d3cb42a1c0a444d2e0f9182822b36601 # github-workflows main (8a444c5)
     with:
       # Keep the assets ref in lock-step with the `uses:` ref above.
-      workflows_ref: ddb926a3bf4398724bedf950af689d0415be4f66
+      workflows_ref: 8a444c56d3cb42a1c0a444d2e0f9182822b36601
       # No `panel_models:` here on purpose. The reusable now reads the
       # CURSOR_PANEL_MODELS variable itself, resolved against this repo and the
       # org, so wiring the same variable through an input would be redundant.
