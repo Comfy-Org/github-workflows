@@ -163,6 +163,40 @@ deliberately holds no credential for; tracked as BE-15604, and documented as a
 caveat in [the setup
 guide](../../docs/callers/cursor-review.md#panel-integrity).
 
+### Why a Cursor cell failed: `error_class`
+
+A Cursor-hosted cell that dies on a usage limit, a billing problem or an auth
+failure used to upload only the generic pre-seeded `error`, while the real cause
+(e.g. `ActionRequiredError: Monthly additional usage limit reached ...`) sat in
+the job log's `=== Stderr ===` dump. The `review` job's **Classify cell error**
+step runs [`cell-error.py`](cell-error.py) after `Run cursor review` and before
+the upload. Only when `findings.json` is a JSON object whose `status` is not
+`ok`, and its stderr (or, failing that, a line-anchored `<Name>Error: ` line of
+its stdout, outside a fenced code block, read only when the whole stdout fits
+the 256 KiB tail so no opening fence was cut off) carries a recognised CLI error, it
+rewrites three fields:
+
+| Field | Contract |
+|---|---|
+| `error` | `<prefix>[ (resets <reset>)]: <excerpt>` — the prefix is one of `Cursor usage limit reached`, `Cursor billing error`, `Cursor authentication failed`, `Cursor agent CLI error`; the excerpt is sanitized with `agent-error.py`'s `sanitize` (disallowed characters replaced, `::` / `##[` broken, one line) after tokens, auth headers, emails and organization names are redacted, and withheld outright when it holds any 16-char slice of the step's `CURSOR_API_KEY`. At most 300 characters. |
+| `error_class` | `usage_limit`, `billing`, `auth` (a 401/403 after `status` / `HTTP` / `code` / `Error:`, unauthorized, invalid API key) or `cli_error` (any other recognised `...Error:` line). |
+| `error_reset` | Present only on a `usage_limit` or `billing` message that gave one: `Mon 1 UTC` (the next first of the month, for "resets on the 1st of the month (UTC)") or the ISO time the message quoted. |
+
+Nothing parses → the generic message stays, and no `error_class` is added. An
+`ok` record is never touched. Cursor's transient `RetriableError:
+[resource_exhausted]` is deliberately not one of these classes: `stop-on-submit.py`
+retries and warns about it. Once the rewrite has landed, the step also prints one `::warning::`
+naming the cell and the class (never the excerpt). It runs only when the
+trusted assets checkout succeeded (never a PR-authored copy), exits 0 on
+anything and changes no verdict — the leg still goes red in `Fail the leg when the cell did not submit`,
+and `status` stays `error`.
+
+**These fields are forgeable.** The cell's agent runs `--trust` with shell access
+in the same job and can write its own stderr capture and `findings.json`, so a
+prompt-injected cell can claim any class or reset. `error_class` is an
+availability signal for humans and alerting; nothing may read it to excuse a
+cell, tolerate a failure or widen an approval.
+
 ### Delivery, the body-only fallback, and a throttled POST
 
 The review reaches the PR as one `POST /pulls/{n}/reviews`. When GitHub rejects that request over an inline position, the run retries **once** without anchors — the same findings as prose, in one body-only review — and when even that fails, or the run's token cannot write to the PR at all, the review is written to the job summary instead so the findings are never lost outright. A nonzero response is not proof nothing was written, though: GitHub answers a rate limit, a secondary rate limit or abuse detection with **429 or 403** as readily on a request it went on to *serve* as on one it refused. So before the retry the run asks the PR whether the first review actually landed. A confirmed **present** answer is reported as delivered and nothing more is written; a confirmed **absent** posts the fallback.
@@ -267,6 +301,7 @@ the consolidated review's panel table. See [Panel integrity](#panel-integrity).
 | [`fence-diff.py`](fence-diff.py) | Wraps the reviewed diff (plus the incremental hunks, and the judge's panel-findings block) in `=== BEGIN/END DIFF <nonce> ===` fences. The diff is attacker-authored PR bytes, so static literal fences are not a control; the nonce is what a PR cannot forge. Each prompt-build step mints its OWN nonce (`mint`), into a shell variable rather than a step `env:` or job output — Actions dumps a step's env map into the public run log, and a per-prompt value means a leak in one job cannot forge a fence in another. Copies the body through **byte for byte** — it never defangs or normalizes the payload. |
 | [`incremental-diff.py`](incremental-diff.py) | Builds the incremental "hunks new since the last reviewed round" block as the difference between two PR patches (`build`), and verifies the result really is a subset of the reviewed diff (`check`) so the workflow can discard it if it is not. Never a commit range: `git diff LAST_REVIEWED...HEAD` carries every commit a merge of the base branch brought in — see [the ledger section](#the-prior-review-ledger-and-the-repeat-policy). |
 | [`agent-error.py`](agent-error.py) | Run by each **direct-API** cell's **Report cell outcome** step, and only when that cell did not submit: prints WHY it failed. Both direct lanes send their agent's structured output to a file (`codex-events.jsonl`, `claude-result.json`) that is never echoed, because it also holds the agent's prose — so an API-level failure, which `codex exec --json` reports as an event on **stdout**, used to leave the log showing a non-zero exit and nothing else, and the lane's failures had to be inferred from job DURATION (a real `insufficient_quota` / `credit_balance_exhausted` outage was discarded that way). It prints an allowlist of short provider metadata (`type`, `subtype`, `is_error`, `code`, `param`, `status`, `message`, and Claude Code's `api_error_status` / `terminal_reason`) from objects that look like errors, plus a census of event types. **Two** allowlists, and the second is the load-bearing one: restricting the FIELDS is not enough, because the agent writes part of this file — it chooses the `arguments` of its own MCP tool calls — so a prompt-injected one could plant `{"error": {"message": "…"}}` there and a walk that descended into every value would print it. **Descent** is therefore an allowlist too (`ENVELOPE_KEYS`: `error`, `last_error`, `item`, `response`, `data`, `detail`), so the model's writable subtrees are never reached rather than denied one by one; widen it only to a key a CLI owns. An `error` KEY is read on its own terms, since a provider's error object need not describe itself as an error (OpenAI's says `insufficient_quota`). Values are sanitized by REPLACING disallowed characters, never deleting them, and both the `::` and legacy `##[command]` forms are broken with a single-pass regex (`str.replace` does not rescan its own output, so `a:::b` defeated it). Reads the **tail** of the file, not the head: the event that explains a failure is the last thing an agent writes. Exits **0 on anything** — missing, truncated, non-JSON, invalid UTF-8, or nested deeply enough that `json.loads` raises `RecursionError` (a RuntimeError, not a ValueError; 400 KB of `[` suffices) — because it runs after the cell already failed and an abort under the step's `bash -e` would cost the status line. **One stated exception** to withholding model-written fields: Claude Code puts an API failure's cause in `result` — the same field its review prose uses — and reports `subtype=success` on a failed call, so the cause is printed under gates: only from the top-level `{"type":"result"}` object with `is_error` true; only when the CLI marked it an API failure (a numeric `api_error_status` — the pinned CLI's real 401 is `Invalid API key · Fix external API key`, with no preamble — or an `API Error: <status> ` preamble); never when it holds the `sk-ant-` prefix or any 16-char slice of the step's own `ANTHROPIC_API_KEY` (the screen `findings.json` gets, which a 120-char cut would otherwise slip past Actions' exact-value mask); and cut to 120 sanitized chars. A prompt-injected agent can forge the preamble, so it is a bounded, documented channel, not a safe one; it was taken knowingly because the cause appears nowhere else and the file is not uploaded. A failure with neither marker prints nothing rather than a guess. The raw file is not uploaded either: the Anthropic lane screens `findings.json` for a leaked API key before publishing it, and shipping the unscreened transcript alongside would route the agent's prose past that guard. |
+| [`cell-error.py`](cell-error.py) | Run by each **Cursor-hosted** cell's **Classify cell error** step, after `Run cursor review` and before the upload: when the cell did not submit (`status` is not `ok`), classifies the CLI error in its stderr (then anchored `<Name>Error: ` lines of stdout) as `usage_limit` / `billing` / `auth` / `cli_error` and writes a sanitized, prefixed `error` plus `error_class` and `error_reset` into `findings.json`, with one `::warning::` naming the class. Sanitizes through `agent-error.py`'s `sanitize` (imported, not copied), redacts tokens / auth headers / organization names and withholds an excerpt holding a slice of `CURSOR_API_KEY`. Never touches an `ok` record, exits 0 on anything, changes no verdict. The fields are forgeable by a prompt-injected cell — see [Why a Cursor cell failed](#why-a-cursor-cell-failed-error_class). |
 | [`catalog-drift.py`](catalog-drift.py) | Backs the weekly catalog-drift check. Extracts the pins from `cursor-review.yml`, diffs them against raw `cursor-agent models` output, and renders the sticky issue title + body (delisted pins, pins marked NO-ZDR, unpinned same-lab ids, catalog ids from unpinned families, stale audit date). Reports only — it never edits a pin. |
 
 ## Adopt it in your repo
