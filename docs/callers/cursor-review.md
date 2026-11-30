@@ -942,7 +942,10 @@ After `Post review` lands, `auto-approve.py decide` submits one of:
   posts one **standing REQUEST_CHANGES** carrying the reasons verbatim and the
   next step (re-run the round by removing and re-adding the `review_label`
   label — `cursor-review` by default — or — when the cause would recur, e.g. the findings did not land as
-  threads or the reviewed diff is empty — a human is needed). Without it, a PR
+  threads or the reviewed diff is empty — a human is needed; when the panel cells
+  failed on a Cursor usage limit, billing error or auth failure, it names that
+  cause and says to re-run after the reset, or once billing or the API key is
+  fixed). Without it, a PR
   whose threads all get resolved would look done although nothing approved it.
   The next no-decision round replaces it (it never stacks); the next round that
   approves — or, under `defer_approval`, that passes, and cursor-approve's
