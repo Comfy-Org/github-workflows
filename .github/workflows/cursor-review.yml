@@ -1003,7 +1003,8 @@ on:
         description: >-
           Optional Slack channel id (e.g. C0123456789) for ONE operator alert per
           Cursor usage-limit / billing event, posted with SLACK_BOT_TOKEN (the bot
-          must be in the channel, scope chat:write). Deduped through the caller
+          must be in the channel, scopes chat:write plus channels:read or groups:read
+          for the conversations.info check that it is not a multi-person DM). Deduped through the caller
           repo's Actions cache: per repo per event for a pull_request_target
           caller, per PR per event for a pull_request caller, and two concurrent
           first runs can both alert. Unset → the cause goes to the `Limit alert`

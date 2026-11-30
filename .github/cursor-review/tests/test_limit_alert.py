@@ -51,8 +51,10 @@ def limit(kind="usage_limit", reset=None, error="Cursor usage limit reached: x")
 class Run:
     """One script invocation with GITHUB_OUTPUT / GITHUB_STEP_SUMMARY captured."""
 
-    def __init__(self, argv, env=None, posted=None):
-        self.argv, self.env, self.posted = argv, env or {}, posted
+    CHANNEL = {"is_im": False, "is_mpim": False}
+
+    def __init__(self, argv, env=None, posted=None, conversation=CHANNEL):
+        self.argv, self.env, self.posted, self.conversation = argv, env or {}, posted, conversation
 
     def __enter__(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -72,8 +74,18 @@ class Run:
             self.calls.append((token, channel, text))
             return True if self.posted is None else self.posted
 
+        def fake_urlopen(request, timeout=None):
+            # Only conversations.info reaches here: `post` is faked above.
+            self.lookups.append(request.full_url)
+            if isinstance(self.conversation, Exception):
+                raise self.conversation
+            body = self.conversation if "ok" in self.conversation else {"ok": True, "channel": self.conversation}
+            return contextlib.nullcontext(io.BytesIO(json.dumps(body).encode("utf-8")))
+
+        self.lookups = []
         stdout = io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(limit_alert, "post", fake_post), \
+                mock.patch.object(limit_alert.urllib.request, "urlopen", fake_urlopen), \
                 contextlib.redirect_stdout(stdout):
             self.code = limit_alert.main(self.argv, now=NOW)
         self.log = stdout.getvalue()
@@ -134,6 +146,16 @@ class DedupKeyTest(unittest.TestCase):
 
     def test_window_from_first_of_month_hint(self):
         self.assertEqual(limit_alert.reset_window("Dec 1 UTC", NOW), "2026-12-01")
+
+    def test_first_of_month_hint_keeps_a_one_day_grace(self):
+        # A retry the day after the reset keeps the dated window, as the ISO form does.
+        dec2 = datetime.datetime(2026, 12, 2, 6, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(limit_alert.reset_window("Dec 1 UTC", dec2), "2026-12-01")
+        self.assertEqual(limit_alert.reset_window("2026-12-01T00:00Z", dec2), "2026-12-01")
+        jan1 = datetime.datetime(2027, 1, 1, 6, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(limit_alert.reset_window("Dec 31 UTC", jan1), "2026-12-31")
+        dec3 = datetime.datetime(2026, 12, 3, tzinfo=datetime.timezone.utc)
+        self.assertEqual(limit_alert.reset_window("Dec 1 UTC", dec3), "2026-12")
 
     def test_first_of_month_hint_rolls_into_next_year(self):
         dec = datetime.datetime(2026, 12, 15, tzinfo=datetime.timezone.utc)
@@ -276,6 +298,27 @@ class UnconfiguredTest(unittest.TestCase):
                 self.assertEqual(send.calls, [], channel)
         with Run(self.ARGV, env={"SLACK_BOT_TOKEN": TOKEN, "SLACK_ALERT_CHANNEL": "G0123456789"}) as send:
             self.assertEqual(len(send.calls), 1)
+            self.assertEqual(send.lookups, ["https://slack.com/api/conversations.info?channel=G0123456789"])
+
+    def test_a_multi_person_dm_is_refused(self):
+        # A G id can be an MPIM or a private channel; only Slack can say which.
+        env = {"SLACK_BOT_TOKEN": TOKEN, "SLACK_ALERT_CHANNEL": "G0123456789"}
+        for conversation in ({"is_im": False, "is_mpim": True}, {"is_im": True, "is_mpim": False}):
+            with Run(self.ARGV, env=env, conversation=conversation) as send:
+                self.assertEqual(send.calls, [], conversation)
+                self.assertNotIn("sent", send.outputs)
+                self.assertIn("could not be confirmed as a channel", send.summary_text)
+        with Run(self.ARGV, env=env, conversation={"is_im": False, "is_mpim": False, "is_private": True}) as send:
+            self.assertEqual(len(send.calls), 1)
+
+    def test_an_unconfirmed_channel_is_not_sent_to(self):
+        # Fails closed: a missing scope, a transport error or a reply missing the flags.
+        env = {"SLACK_BOT_TOKEN": TOKEN, "SLACK_ALERT_CHANNEL": "C0123456789"}
+        for conversation in ({"ok": False, "error": "missing_scope"}, OSError("down"), {"is_im": False},
+                             {"ok": True, "channel": "x"}):
+            with Run(self.ARGV, env=env, conversation=conversation) as send:
+                self.assertEqual(send.code, 0)
+                self.assertEqual(send.calls, [], conversation)
 
     def test_a_cache_hit_is_an_annotation_not_only_a_summary(self):
         env = {"SLACK_BOT_TOKEN": TOKEN, "SLACK_ALERT_CHANNEL": "C0123456789"}

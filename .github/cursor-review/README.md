@@ -274,7 +274,10 @@ Limits, stated plainly:
   key deduped only by class and window would hide another author's event.
 - **Channel ids only.** `SLACK_ALERT_CHANNEL` must be a `C…` or `G…` id; a
   `D…`, `U…` or `W…` id (which `chat.postMessage` would deliver as a DM) is
-  refused.
+  refused. A `G…` id can also be a multi-person DM, so `conversations.info`
+  must then confirm `is_im` and `is_mpim` are both false; a lookup that fails
+  (missing scope included) sends nothing. The bot needs `channels:read` for a
+  public channel or `groups:read` for a private one.
 
 ### Delivery, the body-only fallback, and a throttled POST
 
@@ -455,7 +458,7 @@ jobs:
 | Secret | `OPENAI_API_KEY` | no | Only with `openai_direct_model`: bills the optional direct-OpenAI cells. Use a project-scoped service-account key with a spend limit. |
 | Secret | `ANTHROPIC_API_KEY` | no | Only with `anthropic_direct_model` or `judge_direct_model`: bills the optional direct-Anthropic cells and direct judge. Use a key scoped to its own Anthropic workspace with a spend limit, never a personal key. A key that hits that limit falls back to Cursor for the run (see `anthropic_direct_model`). |
 | Secret | `SLACK_BOT_TOKEN` | no | Enables start/complete DMs to the triggerer, and the `SLACK_ALERT_CHANNEL` operator alert. |
-| Secret | `SLACK_ALERT_CHANNEL` | no | A Slack channel id (e.g. `C0123456789`) for ONE operator alert per Cursor usage-limit / billing event — see [Operator alert](#operator-alert-one-notice-per-cursor-limit-event). Needs `SLACK_BOT_TOKEN` (`chat:write`, bot in the channel). Never a DM. |
+| Secret | `SLACK_ALERT_CHANNEL` | no | A Slack channel id (e.g. `C0123456789`) for ONE operator alert per Cursor usage-limit / billing event — see [Operator alert](#operator-alert-one-notice-per-cursor-limit-event). Needs `SLACK_BOT_TOKEN` (`chat:write`, plus `channels:read` / `groups:read` for the not-a-DM check; bot in the channel). Never a DM. |
 | Variable | `CURSOR_REVIEW_DM_EMAIL_MAP` | no | Maps GitHub logins → emails for Slack DM lookup. |
 
 **3. Trigger a review** by adding the `cursor-review` label to a PR. That's it.

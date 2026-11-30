@@ -18,7 +18,8 @@ cell carries `error_class` `usage_limit` or `billing`, it picks ONE event
 ``send`` always writes the classified cause to $GITHUB_STEP_SUMMARY. With
 ``--already-sent true`` (the job's cache hit) it stops there. Otherwise it
 posts the event to the Slack channel in ``SLACK_ALERT_CHANNEL`` via
-chat.postMessage with ``SLACK_BOT_TOKEN``, and writes `sent=true` only when
+chat.postMessage with ``SLACK_BOT_TOKEN`` — once conversations.info has
+confirmed it is a channel, not a DM or multi-person DM — and writes `sent=true` only when
 Slack answered ok, so the job saves the dedup key only for an alert that landed.
 With either unset it skips the notice and exits 0. It never DMs anyone.
 
@@ -80,6 +81,7 @@ MAX_CELLS = 64
 MAX_LABEL = 80
 MAX_AHEAD_DAYS = 62
 SLACK_URL = "https://slack.com/api/chat.postMessage"
+SLACK_INFO_URL = "https://slack.com/api/conversations.info"
 SLACK_TIMEOUT = 15
 
 _MONTHS = {
@@ -120,13 +122,16 @@ def reset_window(reset, now: datetime.datetime) -> str:
         if not match or match.group(1) not in _MONTHS:
             return fallback
         month, dom = _MONTHS[match.group(1)], int(match.group(2))
-        # No year in this form: the next such date on or after today.
-        for year in (now.year, now.year + 1):
+        # No year in this form: the next such date on or after yesterday, the
+        # same one-day grace the ISO form gets below, so a retry the day after
+        # a `Dec 1 UTC` reset keeps `2026-12-01` rather than the month.
+        floor = now.date() - datetime.timedelta(days=1)
+        for year in (floor.year, floor.year + 1):
             try:
                 candidate = datetime.date(year, month, dom)
             except ValueError:
                 return fallback
-            if candidate >= now.date():
+            if candidate >= floor:
                 day = candidate
                 break
     if day is None:
@@ -248,6 +253,35 @@ def run_url() -> str:
     return f"{server}/{repo}/actions/runs/{run_id}"
 
 
+def is_channel(token: str, channel: str) -> bool:
+    """True only when conversations.info names ``channel`` a channel, not a DM.
+
+    An id's prefix cannot tell a multi-person DM from a private channel (both
+    can be `G…`), so ask Slack. Fails closed: a lookup error, a missing scope
+    or a reply without both flags explicitly false is not a channel.
+    """
+    request = urllib.request.Request(
+        f"{SLACK_INFO_URL}?channel={channel}",
+        headers={"Authorization": f"Bearer {token}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=SLACK_TIMEOUT) as response:
+            body = json.loads(response.read(64 * 1024).decode("utf-8"))
+    except Exception:  # noqa: BLE001 — delivery is best-effort, see the docstring
+        print("Slack channel lookup failed (transport); not sending")
+        return False
+    if not isinstance(body, dict) or body.get("ok") is not True:
+        error = body.get("error") if isinstance(body, dict) else None
+        print(f"Slack channel lookup rejected ({safe_label(error or 'unknown')}); not sending")
+        return False
+    info = body.get("channel")
+    if not isinstance(info, dict) or info.get("is_im") is not False or info.get("is_mpim") is not False:
+        print("SLACK_ALERT_CHANNEL is a direct message, not a channel; not sending")
+        return False
+    return True
+
+
 def post(token: str, channel: str, text: str) -> bool:
     payload = json.dumps({"channel": channel, "text": text, "unfurl_links": False}).encode("utf-8")
     request = urllib.request.Request(
@@ -303,11 +337,16 @@ def cmd_send(args, now: datetime.datetime) -> int:
         _summary(kind, window, cells, "No operator alert sent: `SLACK_ALERT_CHANNEL` or `SLACK_BOT_TOKEN` is not set.")
         print("Operator alert not configured (needs SLACK_BOT_TOKEN + SLACK_ALERT_CHANNEL); cause written to the job summary")
         return 0
-    # C (public) / G (private) channel ids only: chat.postMessage to a D (DM),
-    # U or W (user) id delivers a DM, and this never DMs anyone.
+    # C / G conversation ids only: chat.postMessage to a D (DM), U or W (user)
+    # id delivers a DM, and this never DMs anyone. A G id can also be a
+    # multi-person DM, so `is_channel` then asks Slack which it is.
     if not re.match(r"^[CG][A-Z0-9]{7,19}$", channel):
         _summary(kind, window, cells, "No operator alert sent: `SLACK_ALERT_CHANNEL` is not a Slack channel id.")
         print("SLACK_ALERT_CHANNEL is not a Slack channel id (e.g. C0123456789); not sending")
+        return 0
+    if not is_channel(token, channel):
+        _summary(kind, window, cells, "No operator alert sent: `SLACK_ALERT_CHANNEL` could not be confirmed as a "
+                 "channel (not a DM); see the step log.")
         return 0
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     url = run_url()
