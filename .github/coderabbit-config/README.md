@@ -28,7 +28,7 @@ a schema library calls "invalid":
 | Class | Severity | Because |
 |---|---|---|
 | YAML parse error | error | CodeRabbit cannot read the file at all. |
-| `maxLength` violation | error | File-rejecting. The schema carries **17** per-field caps, 50 → 20,000 chars. |
+| `maxLength` violation | error | File-rejecting. The schema carries **17** per-field caps, 50 → 32,000 chars. |
 | type / enum error | error | File-rejecting. |
 | unknown / additional property | **warning** | CodeRabbit *strips* an unrecognized key rather than rejecting the file. Reported wherever the schema object accepts only the names it lists — see below. |
 | config path that is not a regular file, or > 512 KiB | exit 2 | "I could not check" must never look like a pass. A path resolving outside the repo root (symlinks resolved) is refused the same way. |

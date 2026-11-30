@@ -23,7 +23,7 @@ Severity is split, mirroring what CodeRabbit itself does with each problem:
 | Problem | Result | Why |
 |---|---|---|
 | YAML parse error | **fails** | CodeRabbit can't read the file at all. |
-| `maxLength` violation | **fails** | File-rejecting. The schema has 14 per-field caps, from 50 to 20,000 chars. |
+| `maxLength` violation | **fails** | File-rejecting. The schema has 17 per-field caps, from 50 to 32,000 chars. |
 | Type / enum error | **fails** | File-rejecting. |
 | Unknown / additional property | **warns** | CodeRabbit *strips* an unrecognized key rather than rejecting the file — so the config loads, but everything under that key silently does nothing. Set `strict_unknown_keys: true` to fail instead. |
 | No `.coderabbit.yaml` at all | **passes** | Reported in the log, so "no config here" never reads the same as "config validated clean". |
