@@ -1149,9 +1149,12 @@ def no_decision_next(reasons: list, label: str = "", panel=None):
     Except when `panel` cells failed on a Cursor usage limit, billing error or
     auth failure (cell-error.py's `error_class`): then a re-run does NOT land
     the same way once the limit resets or the key is fixed, so the text names
-    that cause and says when to re-run. When EVERY cell failed, the review
-    could not have landed as threads, so `the findings did not land` is that
-    failure's consequence, not a cause of its own, and is not reported as one.
+    that cause and says when to re-run — only when a panel-incomplete reason
+    is among `reasons` (a tolerated cell is no blocker) and the panel is not
+    suspected of a forged artifact. When EVERY cell failed and EVERY one is so
+    classified, the review could not have landed as threads, so `the findings
+    did not land` is that failure's consequence, not a cause of its own, and is
+    not reported as one.
     Wording only: the marker stays a re-run one (never `none`), the round
     still withholds, and auto_retry_eligible() is not consulted.
 
@@ -1168,9 +1171,20 @@ def no_decision_next(reasons: list, label: str = "", panel=None):
     causes = [cause for needle, cause in STRUCTURAL_CAUSES
               if any(isinstance(r, str) and needle in r for r in reasons or [])]
     cells = [c for c in panel if isinstance(c, dict)] if isinstance(panel, list) else []
-    classified = _cell_causes(cells)
+    # Only a round the short panel actually withheld names a cell cause: a cell
+    # panel_gate tolerated is not the blocker, and a re-run-after-reset step
+    # would send the reader after the wrong thing. Nor beside a possibly forged
+    # artifact, whose cells wrote the very class that would be named.
+    classified = []
+    if (any(is_panel_incomplete_reason(r) for r in reasons or [])
+            and PANEL_INCONSISTENT_CAUSE not in causes):
+        classified = _cell_causes(cells)
     named = " ".join(f"{cause} ({_cells(n)}); {advice}." for cause, advice, n in classified)
-    if classified and cells and all(c.get("status") != "ok" for c in cells):
+    # The delivery failure is the cell failure's consequence only when EVERY
+    # cell failed AND every one of them carries an actionable class; one
+    # unexplained cell keeps it a cause of its own.
+    if (classified and cells and all(c.get("status") != "ok" for c in cells)
+            and sum(n for *_, n in classified) == len(cells)):
         causes = [c for c in causes if c != dict(STRUCTURAL_CAUSES)[REASON_NOT_DELIVERED]]
     if causes:
         if causes == [PANEL_INCONSISTENT_CAUSE]:
@@ -1185,10 +1199,9 @@ def no_decision_next(reasons: list, label: str = "", panel=None):
         return card.NEXT_HUMAN, f"{text} Also: {named}" if named else text
     if named:
         if any(isinstance(r, str) and r == REASON_HEAD_MOVED for r in reasons or []):
-            nxt, how = card.NEXT_RELABEL, card.next_relabel_text(label)
-        else:
-            nxt, how = card.NEXT_PUSH, card.next_push_text(label)
-        return nxt, f"{named} To re-run: {how[:1].lower()}{how[1:]}"
+            return card.NEXT_RELABEL, f"{named} {card.next_relabel_text(label)}"
+        how = card.next_push_text(label)
+        return card.NEXT_PUSH, f"{named} To re-run: {how[:1].lower()}{how[1:]}"
     if any(isinstance(r, str) and r == REASON_HEAD_MOVED for r in reasons or []):
         # The head moved, so the next round reads a commit with no review on it
         # and a relabel alone starts it. Deliberately NOT auto_retry_eligible():

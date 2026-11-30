@@ -2483,9 +2483,12 @@ def build_panel_summary(panel: list[dict]) -> str:
 
 
 def panel_cause_known(panel: list[dict]) -> bool:
-    """True when a failed cell carries a cause the panel summary names."""
+    """True when EVERY failed cell carries a cause the panel summary names: one
+    unexplained cell still needs the run logs."""
     cell_error = _load_cell_error()
-    return bool(cell_error and cell_error.actionable_causes(panel))
+    failed = [c for c in panel or [] if not isinstance(c, dict) or c.get("status") != "ok"]
+    causes = cell_error.actionable_causes(failed) if cell_error and failed else []
+    return bool(causes) and sum(n for *_, n in causes) == len(failed)
 
 
 def normalize_comments(

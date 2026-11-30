@@ -161,6 +161,13 @@ class PanelSummaryTest(unittest.TestCase):
                                                                             for c in TAA.PANEL_FULL]))
         self.assertIn("the run logs for the underlying cause", posted[0]["body"])
 
+    def test_one_unexplained_cell_keeps_the_run_logs_pointer(self):
+        panel = classified("usage_limit")[:5] + classified("cli_error")[5:]
+        self.assertFalse(PR.panel_cause_known(panel))
+        self.assertTrue(PR.panel_cause_known(classified("usage_limit")))
+        posted = TPR.EndToEndPostTest().run_main([], panel=panel)
+        self.assertIn("the run logs for the underlying cause", posted[0]["body"])
+
     def test_a_crafted_error_and_reset_cannot_reach_the_review(self):
         panel = classified("usage_limit", reset=CRAFTED, error=CRAFTED)
         body = TPR.EndToEndPostTest().run_main([], panel=panel)[0]["body"]
@@ -216,17 +223,44 @@ class ApproverWordingTest(unittest.TestCase):
         nxt, text = AA.no_decision_next(["2/6 panel reviewers did not complete"], panel=panel)
         self.assertEqual(nxt, CARD.NEXT_PUSH)
         self.assertTrue(text.startswith("Cursor usage limit reached, resets Dec 1 UTC (2 panel reviewers)"), text)
-        nxt, _ = AA.no_decision_next(["2/6 panel reviewers did not complete", AA.REASON_HEAD_MOVED], panel=panel)
+        nxt, text = AA.no_decision_next(["2/6 panel reviewers did not complete", AA.REASON_HEAD_MOVED], panel=panel)
         self.assertEqual(nxt, CARD.NEXT_RELABEL)
+        self.assertTrue(text.endswith(" " + CARD.next_relabel_text()), text)
+        self.assertNotIn("To re-run", text)
 
     def test_a_delivery_failure_beside_a_partial_panel_still_needs_a_human(self):
         # Some cells completed, so the review COULD have landed as threads: the
         # failed delivery is a cause of its own, and the cell cause rides along.
         panel = TAA.PANEL_FULL[:4] + classified("usage_limit")[4:]
-        nxt, text = AA.no_decision_next([AA.REASON_NOT_DELIVERED], panel=panel)
+        nxt, text = AA.no_decision_next(["2/6 panel reviewers did not complete", AA.REASON_NOT_DELIVERED],
+                                        panel=panel)
         self.assertEqual(nxt, CARD.NEXT_HUMAN)
         self.assertIn(SAME_WAY, text)
         self.assertIn("Also: Cursor usage limit reached (2 panel reviewers)", text)
+
+    def test_one_unexplained_failed_cell_keeps_the_delivery_cause(self):
+        # Every cell failed, but one on no actionable class: its failure is
+        # not explained, so the delivery failure still needs a human.
+        panel = classified("usage_limit")[:1] + classified("cli_error")[1:]
+        nxt, text = AA.no_decision_next(["6/6 panel reviewers did not complete", AA.REASON_NOT_DELIVERED],
+                                        panel=panel)
+        self.assertEqual(nxt, CARD.NEXT_HUMAN)
+        self.assertIn("the findings did not land as resolvable threads", text)
+        self.assertIn("Also: Cursor usage limit reached (1 panel reviewer)", text)
+
+    def test_a_tolerated_cell_is_not_named_when_the_round_withholds_for_another_reason(self):
+        panel = TAA.PANEL_FULL[:5] + classified("usage_limit")[5:]
+        for reasons in ([AA.REASON_HEAD_MOVED], [AA.REASON_NOT_DELIVERED]):
+            with self.subTest(reasons=reasons):
+                self.assertEqual(AA.no_decision_next(reasons, panel=panel), AA.no_decision_next(reasons))
+
+    def test_a_possibly_forged_panel_names_no_cell_cause(self):
+        panel = TAA.PANEL_FULL[:4] + classified("usage_limit")[4:]
+        reasons = ["2/6 panel reviewers did not complete", AA.REASON_PANEL_INCONSISTENT]
+        nxt, text = AA.no_decision_next(reasons, panel=panel)
+        self.assertEqual(nxt, CARD.NEXT_HUMAN)
+        self.assertNotIn("Also:", text)
+        self.assertNotIn("usage limit", text)
 
     def test_an_unclassified_all_failed_panel_reads_as_before(self):
         panel = TAA.panel_with(*[(c["model"], c["review_type"]) for c in TAA.PANEL_FULL])

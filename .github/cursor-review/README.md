@@ -210,13 +210,17 @@ must be one of the four, and a reset must have a shape `reset_hint` writes:
   one: `6 reviewers: Cursor usage limit reached, resets Dec 1 UTC; re-run after
   reset or once the limit is raised` (billing: `re-run once billing is fixed`;
   auth: `re-run once the Cursor API key is fixed`). An all-failed round's
-  notice then points at that line rather than the run logs.
+  notice then points at that line rather than the run logs — only when every
+  failed cell carries such a cause; one unexplained cell keeps the logs pointer.
 - **The approver's card and standing review** ([`auto-approve.py`](auto-approve.py)):
   the `N/M panel reviewers did not complete` reason names the cause, and the
   next step says when to re-run instead of `A human is needed: ... A re-run would
-  land the same way.` When every cell failed, "the findings did not land as
-  threads" is that failure's consequence and no longer asks for a human; any
-  other structural cause still does, with the cell cause named beside it.
+  land the same way.` Only a round the short panel withheld names it (a cell
+  `approve_max_failed_reviewers` tolerated is no blocker), and never beside a
+  possibly forged artifact. When every cell failed and every one carries such a
+  cause, "the findings did not land as threads" is that failure's consequence
+  and no longer asks for a human; any other structural cause still does, with
+  the cell cause named beside it.
 
 Neither renders the cell's `error` excerpt: it is cell-written text, and these
 comments post under the bot and approver identities. The wording is all that
