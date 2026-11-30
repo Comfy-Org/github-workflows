@@ -228,10 +228,23 @@ Limits, stated plainly:
 - **Racy.** Two runs that both look up before either saves both send.
 - **Forgeable.** `error_class` / `error_reset` come from model-writable
   artifacts (see [above](#why-a-cursor-cell-failed-error_class)), so a
-  prompt-injected cell can trigger a false alert, at most one per window. The
-  message is built from the validated class, a re-rendered date and a cell
-  count only — never the `error` excerpt — and tells the reader to confirm in
-  the run log.
+  prompt-injected cell can trigger a false alert for every window it can name:
+  each class times about 64 believable dates plus the month fallback, on the
+  order of 130 per cache scope (and unbounded across PRs for a `pull_request`
+  caller). The message is built from the validated class, a re-rendered date
+  and a cell count only — never the `error` excerpt — and tells the reader to
+  confirm in the run log.
+- **A forged alert can suppress the real one.** The fake record caches the
+  very key a genuine cap in that window builds, so the real event then hits
+  the cache and is not re-sent. A cache hit therefore emits a `::warning::`
+  annotation on the run naming the key, not only a summary line; whoever opens
+  a failed run still sees the cap.
+- **Not with `byok`.** The job is skipped when `byok` is on: the key is then
+  the PR author's own, its cap is theirs rather than a repo-wide outage, and a
+  key deduped only by class and window would hide another author's event.
+- **Channel ids only.** `SLACK_ALERT_CHANNEL` must be a `C…` or `G…` id; a
+  `D…`, `U…` or `W…` id (which `chat.postMessage` would deliver as a DM) is
+  refused.
 
 ### Delivery, the body-only fallback, and a throttled POST
 

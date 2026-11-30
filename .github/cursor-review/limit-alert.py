@@ -41,10 +41,15 @@ TRUST. The fields are FORGEABLE: the cell's agent runs `--trust` with shell
 access and can write its own findings.json, so a prompt-injected cell can claim
 a limit that never happened. So nothing free-form reaches the alert, the
 summary or the log: the class must be one of ``ALERT_CLASSES``, the window is
-re-rendered from parsed integers, and the cell label is reduced to a bounded
-`[A-Za-z0-9._/-]` set. The `error` excerpt is never read. The worst a forged
-record can do is send one misleading alert per window, and the alert says
-where to check.
+re-rendered from parsed integers, and the only other text (the repo name, a
+Slack error code) is reduced to a bounded `[A-Za-z0-9._/-]` set. The `error`
+excerpt is never read. What a forged record CAN do, per cache scope: send a
+misleading alert for every window it can name — each class times about 64
+believable dates plus the month fallback, so on the order of 130 — and, worse,
+cache the very key a genuine event in that window will build, so the real cap
+then hits the cache and is not re-sent. A cache hit therefore prints a
+``::warning::`` (an annotation on the run, not just a summary line) naming the
+key, so a suppressed event is still visible to whoever opens a failed run.
 
 DIAGNOSTIC ONLY: both modes exit 0 on anything — a missing, oversized,
 non-JSON or symlinked artifact, a Slack outage. The panel's pass/fail stays
@@ -170,22 +175,21 @@ def _read_record(path: str):
 
 
 def collect(panel_dir: str, now: datetime.datetime) -> list:
-    """[(class, window, label)] for every alertable cell under ``panel_dir``."""
+    """[(class, window)] for every alertable cell under ``panel_dir``."""
     try:
         names = sorted(os.listdir(panel_dir))
     except OSError:
         return []
     events = []
-    for name in names[:MAX_CELLS]:
-        if not name.startswith("findings-"):
-            continue
+    # Filter BEFORE capping, so unrelated entries cannot push real cells out.
+    for name in [n for n in names if n.startswith("findings-")][:MAX_CELLS]:
         record = _read_record(os.path.join(panel_dir, name, "findings.json"))
         if record is None or record.get("status") == "ok":
             continue
         kind = record.get("error_class")
         if kind not in ALERT_CLASSES:
             continue
-        events.append((kind, reset_window(record.get("error_reset"), now), safe_label(name[len("findings-"):])))
+        events.append((kind, reset_window(record.get("error_reset"), now)))
     return events
 
 
@@ -199,7 +203,7 @@ def pick(events: list):
     """
     if not events:
         return None
-    kind, window, _ = min(events, key=lambda e: (ALERT_CLASSES.index(e[0]), len(e[1]) != 10, e[1]))
+    kind, window = min(events, key=lambda e: (ALERT_CLASSES.index(e[0]), len(e[1]) != 10, e[1]))
     cells = sum(1 for e in events if e[0] == kind and e[1] == window)
     return kind, window, cells
 
@@ -289,7 +293,9 @@ def cmd_send(args, now: datetime.datetime) -> int:
         return 0
     if args.already_sent == "true":
         _summary(kind, window, cells, f"Operator alert already sent for this window (dedup key `{dedup_key(kind, window)}` is cached); not re-sent.")
-        print("Operator alert already sent for this window; not re-sending")
+        print(f"::warning::Cursor {kind} reported for window {window}, but its operator alert was NOT re-sent: "
+              f"dedup key {dedup_key(kind, window)} is already cached. The class is model-writable, so an earlier "
+              "alert for this key may have been forged; confirm in the Classify cell error step.")
         return 0
     token = os.environ.get("SLACK_BOT_TOKEN", "").strip()
     channel = os.environ.get("SLACK_ALERT_CHANNEL", "").strip()
@@ -297,7 +303,9 @@ def cmd_send(args, now: datetime.datetime) -> int:
         _summary(kind, window, cells, "No operator alert sent: `SLACK_ALERT_CHANNEL` or `SLACK_BOT_TOKEN` is not set.")
         print("Operator alert not configured (needs SLACK_BOT_TOKEN + SLACK_ALERT_CHANNEL); cause written to the job summary")
         return 0
-    if not re.match(r"^[A-Z0-9]{8,20}$", channel):
+    # C (public) / G (private) channel ids only: chat.postMessage to a D (DM),
+    # U or W (user) id delivers a DM, and this never DMs anyone.
+    if not re.match(r"^[CG][A-Z0-9]{7,19}$", channel):
         _summary(kind, window, cells, "No operator alert sent: `SLACK_ALERT_CHANNEL` is not a Slack channel id.")
         print("SLACK_ALERT_CHANNEL is not a Slack channel id (e.g. C0123456789); not sending")
         return 0

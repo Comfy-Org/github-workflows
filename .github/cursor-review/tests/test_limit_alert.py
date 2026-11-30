@@ -148,7 +148,8 @@ class DedupKeyTest(unittest.TestCase):
             self.assertEqual(limit_alert.reset_window(reset, NOW), "2026-11", reset)
 
     def test_implausible_dates_fall_back_to_the_month(self):
-        # A forged record cannot mint a fresh window per run with far dates.
+        # Far dates are not believed; this bounds, not removes, forged windows
+        # (about 64 dates + the month per class, see the TRUST docstring).
         self.assertEqual(limit_alert.reset_window("2031-01-01T00:00Z", NOW), "2026-11")
         self.assertEqual(limit_alert.reset_window("2020-01-01T00:00Z", NOW), "2026-11")
 
@@ -229,6 +230,14 @@ class DedupSequenceTest(unittest.TestCase):
             with Run(["plan", "--panel-dir", panel]) as plan:
                 self.assertEqual(plan.outputs, {"alert": "false"})
 
+    def test_unrelated_entries_do_not_push_real_cells_past_the_cap(self):
+        with tempfile.TemporaryDirectory() as panel:
+            for i in range(limit_alert.MAX_CELLS + 5):
+                os.makedirs(os.path.join(panel, f"a-noise-{i:03d}"))
+            write_cell(panel, "z", limit())
+            with Run(["plan", "--panel-dir", panel]) as plan:
+                self.assertEqual(plan.outputs.get("alert"), "true")
+
     def test_missing_panel_dir_exits_zero(self):
         with Run(["plan", "--panel-dir", "/nonexistent/panel"]) as plan:
             self.assertEqual(plan.code, 0)
@@ -259,6 +268,19 @@ class UnconfiguredTest(unittest.TestCase):
         with Run(self.ARGV, env=env) as send:
             self.assertEqual(send.code, 0)
             self.assertEqual(send.calls, [])
+
+    def test_dm_and_user_ids_are_refused(self):
+        for channel in ("D0123456789", "U0123456789", "W0123456789"):
+            env = {"SLACK_BOT_TOKEN": TOKEN, "SLACK_ALERT_CHANNEL": channel}
+            with Run(self.ARGV, env=env) as send:
+                self.assertEqual(send.calls, [], channel)
+        with Run(self.ARGV, env={"SLACK_BOT_TOKEN": TOKEN, "SLACK_ALERT_CHANNEL": "G0123456789"}) as send:
+            self.assertEqual(len(send.calls), 1)
+
+    def test_a_cache_hit_is_an_annotation_not_only_a_summary(self):
+        env = {"SLACK_BOT_TOKEN": TOKEN, "SLACK_ALERT_CHANNEL": "C0123456789"}
+        with Run(self.ARGV + ["--already-sent", "true"], env=env) as send:
+            self.assertRegex(send.log, r"(?m)^::warning::.*NOT re-sent")
 
     def test_post_targets_the_channel_never_a_dm(self):
         env = {"SLACK_BOT_TOKEN": TOKEN, "SLACK_ALERT_CHANNEL": "C0123456789"}
@@ -363,6 +385,9 @@ class WorkflowShapeTest(unittest.TestCase):
         for step in ("Download panel findings", "Classify limit event", "Look up the dedup key",
                      "Alert an operator", "Write the dedup marker", "Save the dedup key"):
             self.assertIn("continue-on-error: true", steps[step], step)
+
+    def test_the_alert_job_skips_byok(self):
+        self.assertRegex(job_block("limit-alert"), r"\n    if: \$\{\{ !cancelled\(\) && !inputs\.byok && ")
 
     def test_the_alert_channel_reaches_only_the_alert_job(self):
         text = read_workflow()

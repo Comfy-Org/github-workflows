@@ -1007,7 +1007,8 @@ on:
           repo's Actions cache: per repo per event for a pull_request_target
           caller, per PR per event for a pull_request caller, and two concurrent
           first runs can both alert. Unset → the cause goes to the `Limit alert`
-          job summary only. Never DMs PR authors.
+          job summary only. Never DMs anyone (a D/U/W id is refused). Not used
+          with `byok`, whose cap is the PR author's own key.
         required: false
       BOT_APP_PRIVATE_KEY:
         description: PEM private key matching the bot_app_id input. Required only when bot_app_id is set.
@@ -7779,6 +7780,13 @@ jobs:
     # concurrent first runs can both miss and both alert. And the fields are
     # FORGEABLE (the cell's agent can write its own artifact), so the alert is
     # built from validated class / date parts only, never the `error` excerpt.
+    # A forged record can also cache the key a REAL event in that window will
+    # build, suppressing its alert; a cache hit therefore emits a ::warning::
+    # annotation naming the key, not only a summary line.
+    #
+    # Skipped under `byok`: CURSOR_API_KEY is then the PR author's own key, so
+    # its cap is that author's, not a repo-wide outage an operator can lift,
+    # and a key deduped only by class and window would hide another author's.
     #
     # Its own job, not a step of `consolidate`: that job runs the judge agent
     # over a PR checkout, and SLACK_BOT_TOKEN must not share a job with it. This
@@ -7787,7 +7795,7 @@ jobs:
     # outage never reds the run.
     name: Limit alert
     needs: [gate, diff-size, review]
-    if: ${{ !cancelled() && needs.gate.outputs.should_run == 'true' && needs.gate.outputs.already_reviewed != 'true' && needs.diff-size.outputs.within_cap == 'true' && needs.review.result != 'skipped' }}
+    if: ${{ !cancelled() && !inputs.byok && needs.gate.outputs.should_run == 'true' && needs.gate.outputs.already_reviewed != 'true' && needs.diff-size.outputs.within_cap == 'true' && needs.review.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
