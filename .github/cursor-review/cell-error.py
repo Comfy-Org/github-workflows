@@ -120,7 +120,8 @@ _AUTH = re.compile(
 _FIRST_OF_MONTH = re.compile(r"resets? on the 1st of (?:the|each|every) month", re.I)
 # The gate's direct-Anthropic probe keeps the same shape of reset time.
 _ISO_RESET = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T| at )[0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?: ?UTC|Z)?"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T| at )[0-9]{2}:[0-9]{2}(?::[0-9]{2})?"
+    r"(?: ?UTC|Z|[+-][0-9]{2}:?[0-9]{2})?"
 )
 
 _REDACTIONS = (
@@ -135,12 +136,13 @@ _REDACTIONS = (
     (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "<email>"),
     # A provider message can name the organization it is billing; the gate's
     # probe withholds that, and so does this — best effort, over the shapes a
-    # name arrives in: `organization: X` / `org_id=X`, a quoted name after the
-    # word, and an `org-...` id. A bare word after "organization" is left
+    # name arrives in: `organization: X` / `org_id=X` (a quoted X redacted
+    # whole), a quoted name after the word, and an `org-...` id. A bare word after "organization" is left
     # alone: "This organization has been disabled" names nobody.
     (
         re.compile(
-            r"\b(organi[sz]ation|org|team|workspace)((?:[ _-]?(?:id|name))?\s*[:=]\s*)\S+",
+            r"\b(organi[sz]ation|org|team|workspace)((?:[ _-]?(?:id|name))?\s*[:=]\s*)"
+            r"(?:(['\"])[^'\"]{1,80}\3|\S+)",
             re.I,
         ),
         r"\1\2<redacted>",

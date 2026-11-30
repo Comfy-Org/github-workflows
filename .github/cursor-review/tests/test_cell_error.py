@@ -159,6 +159,13 @@ class UsageLimitTest(CellCase):
             "2026-12-01T00:00:00Z",
         )
 
+    def test_iso_reset_keeps_a_numeric_offset(self):
+        now = datetime.datetime(2026, 11, 30, tzinfo=datetime.timezone.utc)
+        self.assertEqual(
+            cell_error.reset_hint("limit reached; resets at 2026-12-01T00:00:00+05:30", now),
+            "2026-12-01T00:00:00+05:30",
+        )
+
 
 class ClassTest(CellCase):
     def test_billing(self):
@@ -358,6 +365,14 @@ class SanitizeTest(CellCase):
         self.assertNotIn("Acme", error)
         self.assertNotIn("abc123", error)
         self.assertEqual(cell.record()["error_class"], "usage_limit")
+
+    def test_quoted_organization_name_after_a_separator_is_redacted(self):
+        line = 'ActionRequiredError: usage limit reached; organization: "Acme StealthProject"\n'
+        cell = self.cell(stderr=line)
+        cell.run()
+        error = cell.record()["error"]
+        self.assertNotIn("Acme", error)
+        self.assertNotIn("StealthProject", error)
 
     def test_a_window_of_the_cursor_key_withholds_the_excerpt(self):
         key = "crsrABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
