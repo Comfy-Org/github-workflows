@@ -172,7 +172,8 @@ the job log's `=== Stderr ===` dump. The `review` job's **Classify cell error**
 step runs [`cell-error.py`](cell-error.py) after `Run cursor review` and before
 the upload. Only when `findings.json` is a JSON object whose `status` is not
 `ok`, and its stderr (or, failing that, a line-anchored `<Name>Error: ` line of
-its stdout, outside a fenced code block) carries a recognised CLI error, it
+its stdout, outside a fenced code block, read only when the whole stdout fits
+the 256 KiB tail so no opening fence was cut off) carries a recognised CLI error, it
 rewrites three fields:
 
 | Field | Contract |

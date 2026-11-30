@@ -14,8 +14,10 @@ its stdout capture. stderr is where the CLI reports its own failures (and
 where stop-on-submit.py writes its `stop-on-submit:` status lines, which are
 skipped). stdout is the MODEL's text, which the PR under review can steer, so
 from stdout only a line-anchored `<Name>Error: ` line outside a ``` / `~~~`
-fence is accepted, alone, with no continuation lines. Every capture is opened
-O_NOFOLLOW | O_NONBLOCK and read only when it is a regular file.
+fence is accepted, alone, with no continuation lines — and only when the
+stdout tail is the whole capture, since a cut-off head may have held the
+opening fence. Every capture is opened O_NOFOLLOW | O_NONBLOCK and read only
+when it is a regular file.
 
 WHAT IT WRITES. Only when findings.json is a regular file holding a JSON object
 whose `status` is not exactly `"ok"`: `error` becomes a stable, prefixed,
@@ -109,6 +111,7 @@ ANCHORED = re.compile(r"^([A-Z][A-Za-z0-9]*Error): \S")
 BARE = re.compile(r"^(?:[Ee]rror|ERROR): \S")
 TRANSIENT = re.compile(r"\bRetriableError\b|\[resource_exhausted\]")
 WRAPPER = "stop-on-submit:"
+FENCE = re.compile(r"^(?:`{3,}|~{3,})")
 
 _USAGE = re.compile(r"usage[ _-]limit|spend(?:ing)?[ _-]limit|usage cap", re.I)
 _BILLING = re.compile(
@@ -203,17 +206,25 @@ def candidates(text: str, trusted: bool) -> list:
     """
     lines = text.splitlines()
     found = []
-    fenced = False
+    # The open fence's run (e.g. "````"), or "" outside one.
+    fence = ""
     for i, line in enumerate(lines):
         # stdout is anchored at column 0 exactly; stderr tolerates indentation.
         line = line.strip() if trusted else line.rstrip()
-        if not trusted and line.startswith(("```", "~~~")):
+        if not trusted:
             # A model's prose review quotes code from the diff in fences; an
-            # `Error: ` line in there is the diff's, not the CLI's.
-            fenced = not fenced
-            continue
-        if fenced:
-            continue
+            # `Error: ` line in there is the diff's, not the CLI's. As in
+            # CommonMark, only a run of the opening character at least as long,
+            # with nothing after it, closes the fence.
+            run = FENCE.match(line)
+            if fence:
+                if run and run.group(0)[0] == fence[0] and len(run.group(0)) >= len(fence) \
+                        and line == run.group(0):
+                    fence = ""
+                continue
+            if run:
+                fence = run.group(0)
+                continue
         if not line or line.startswith(WRAPPER) or TRANSIENT.search(line):
             continue
         if not (ANCHORED.match(line) or (trusted and BARE.match(line))):
@@ -296,12 +307,15 @@ def open_regular(path: str, limit: int):
     return os.fdopen(fd, "rb")
 
 
-def read_tail(path: str) -> str:
-    """The last ``MAX_READ`` bytes as text, or '' when unreadable."""
+def read_tail(path: str):
+    """(the last ``MAX_READ`` bytes as text, whether the head was cut off).
+
+    ('', False) when unreadable.
+    """
     try:
         f = open_regular(path, float("inf"))
         if f is None:
-            return ""
+            return "", False
         with f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
@@ -309,12 +323,12 @@ def read_tail(path: str) -> str:
             f.seek(start)
             raw = f.read(MAX_READ)
     except OSError:
-        return ""
+        return "", False
     text = raw.decode("utf-8", "replace")
     if start > 0:
         # The first line was cut in half; it cannot be line-anchored any more.
         text = text.split("\n", 1)[1] if "\n" in text else ""
-    return text
+    return text, start > 0
 
 
 def load_record(path: str):
@@ -351,7 +365,11 @@ def run(args, now: datetime.datetime) -> None:
     if record is not None and record.get("status") == "ok":
         print(f"cell-error: {label} submitted (status=ok); artifact left as written")
         return
-    found = pick(read_tail(args.stderr), read_tail(args.raw))
+    stderr_text, _ = read_tail(args.stderr)
+    raw_text, raw_cut = read_tail(args.raw)
+    # A cut-off stdout may have lost the opening fence of the block its tail
+    # sits in, so no line of it is known to be unfenced: stderr only, then.
+    found = pick(stderr_text, "" if raw_cut else raw_text)
     if not found:
         print(f"cell-error: no recognised CLI error for {label}; generic error kept")
         return

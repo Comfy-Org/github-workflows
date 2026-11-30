@@ -429,6 +429,44 @@ class ReviewRoundTest(CellCase):
         self.assertEqual(cell.record(), SEED)
         self.assertNotIn("::warning::", out)
 
+    def test_shorter_run_does_not_close_a_longer_fence(self):
+        cell = self.cell(raw="````md\n```\nActionRequiredError: usage limit reached\n````\n")
+        out = cell.run()
+        self.assertEqual(cell.record(), SEED)
+        self.assertNotIn("::warning::", out)
+
+    def test_other_fence_char_or_trailing_text_does_not_close(self):
+        cell = self.cell(raw="```\n~~~\n``` not a close\n"
+                             "ActionRequiredError: usage limit reached\n```\n")
+        out = cell.run()
+        self.assertEqual(cell.record(), SEED)
+        self.assertNotIn("::warning::", out)
+
+    def test_error_after_a_matched_close_is_classified(self):
+        cell = self.cell(raw="````\n```\n````  \nActionRequiredError: usage limit reached\n")
+        cell.run()
+        self.assertEqual(cell.record()["error_class"], "usage_limit")
+
+    def test_truncated_stdout_is_not_classified(self):
+        # The opening fence falls outside the tail that is read.
+        raw = "```\n" + ("x" * 80 + "\n") * (cell_error.MAX_READ // 80) \
+            + "ActionRequiredError: usage limit reached\n```\n"
+        cell = self.cell(raw=raw)
+        out = cell.run()
+        self.assertEqual(cell.record(), SEED)
+        self.assertNotIn("::warning::", out)
+
+    def test_untruncated_unfenced_stdout_is_classified(self):
+        cell = self.cell(raw="ActionRequiredError: usage limit reached\n")
+        cell.run()
+        self.assertEqual(cell.record()["error_class"], "usage_limit")
+
+    def test_truncated_stdout_still_reads_stderr(self):
+        raw = ("x" * 80 + "\n") * (cell_error.MAX_READ // 40)
+        cell = self.cell(stderr="AuthenticationError: 401\n", raw=raw)
+        cell.run()
+        self.assertEqual(cell.record()["error_class"], "auth")
+
     def test_auth_timestamp_is_no_reset(self):
         cell = self.cell(stderr="AuthenticationError: token expired at 2026-11-29T00:00:00Z\n")
         out = cell.run()
