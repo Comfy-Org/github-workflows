@@ -6088,6 +6088,11 @@ jobs:
               meta = {"model": c.get("model"), "review_type": c.get("review_type"), "status": c.get("status")}
               if c.get("direct_api") is True:
                   meta["direct"] = True
+              # cell-error.py's classified failure, bounded strings only. The
+              # cell wrote them, so the readers re-validate before rendering.
+              for key, limit in (("error", 300), ("error_class", 20), ("error_reset", 40)):
+                  if c.get("status") != "ok" and isinstance(c.get(key), str):
+                      meta[key] = c[key][:limit]
               panel_meta.append(meta)
           with open("/tmp/judge-findings.json", encoding="utf-8") as f:
               judge = json.load(f)

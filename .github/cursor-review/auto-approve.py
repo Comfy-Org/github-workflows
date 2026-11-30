@@ -316,6 +316,38 @@ def _load_incremental_diff():
     return _load_sibling("incremental-diff.py", "incremental_diff")
 
 
+_CELL_ERROR = []
+
+
+def _cell_causes(panel) -> list:
+    """cell-error.py's `actionable_causes(panel)`: [(cause, advice, count)].
+
+    The classified usage-limit / billing / auth failures of the panel's cells,
+    re-validated on read. [] when the module cannot load, so every reason and
+    next step reads exactly as before the field existed. Loaded once.
+
+    WORDING ONLY. The class is forgeable by a prompt-injected cell (see
+    cell-error.py), so nothing here may read it to tolerate a cell, excuse a
+    reason or choose a gate outcome.
+    """
+    if not _CELL_ERROR:
+        try:
+            _CELL_ERROR.append(_load_sibling("cell-error.py", "cell_error"))
+        except Exception:  # noqa: BLE001 - a missing cause never changes the decision
+            _CELL_ERROR.append(None)
+    module = _CELL_ERROR[0]
+    if module is None:
+        return []
+    try:
+        return module.actionable_causes(panel)
+    except Exception:  # noqa: BLE001 - see above
+        return []
+
+
+def _cells(n: int) -> str:
+    return f"{n} panel {'reviewer' if n == 1 else 'reviewers'}"
+
+
 def _load_card():
     """cursor-approve's card.py: decide writes the status card every round.
 
@@ -645,6 +677,10 @@ def panel_gate(panel: list, max_failed: int = 0):
     if not bad and max_failed <= 0:
         return None, []
     incomplete = f"{len(bad)}/{len(panel)} {PANEL_INCOMPLETE_SUFFIX}"
+    causes = _cell_causes(bad)
+    if causes:
+        # Names the cause only: the reason withholds exactly as it did unnamed.
+        incomplete += f" ({'; '.join(f'{n}: {cause}' for cause, _, n in causes)})"
     tolerable = [c for c in bad if isinstance(c, dict) and c.get("status") == TOLERABLE_CELL_STATUS]
     if len(tolerable) != len(bad) or len(bad) > max_failed:
         return incomplete, []
@@ -1103,12 +1139,24 @@ def open_blocking_rows(threads: list, threshold: str, scope: dict) -> list:
     return rows
 
 
-def no_decision_next(reasons: list, label: str = ""):
+def no_decision_next(reasons: list, label: str = "", panel=None):
     """(next marker, next-step text) for a no-decision round.
 
     A structural cause — the findings did not land as threads, or the reviewed
     diff is empty — comes back the same on a re-run, so it names the cause and
     asks for a human.
+
+    Except when `panel` cells failed on a Cursor usage limit, billing error or
+    auth failure (cell-error.py's `error_class`): then a re-run does NOT land
+    the same way once the limit resets or the key is fixed, so the text names
+    that cause and says when to re-run — only when a panel-incomplete reason
+    is among `reasons` (a tolerated cell is no blocker) and the panel is not
+    suspected of a forged artifact. When EVERY cell failed and EVERY one is so
+    classified, the review could not have landed as threads, so `the findings
+    did not land` is that failure's consequence, not a cause of its own, and is
+    not reported as one.
+    Wording only: the marker stays a re-run one (never `none`), the round
+    still withholds, and auto_retry_eligible() is not consulted.
 
     Of the transient ones, only a moved head can be cleared by a relabel alone:
     the gate's `dup` step skips any head that already carries a bot-posted
@@ -1122,13 +1170,38 @@ def no_decision_next(reasons: list, label: str = ""):
     card = _load_card()
     causes = [cause for needle, cause in STRUCTURAL_CAUSES
               if any(isinstance(r, str) and needle in r for r in reasons or [])]
+    cells = [c for c in panel if isinstance(c, dict)] if isinstance(panel, list) else []
+    # Only a round the short panel actually withheld names a cell cause: a cell
+    # panel_gate tolerated is not the blocker, and a re-run-after-reset step
+    # would send the reader after the wrong thing. Nor beside a possibly forged
+    # artifact, whose cells wrote the very class that would be named.
+    classified = []
+    if (any(is_panel_incomplete_reason(r) for r in reasons or [])
+            and PANEL_INCONSISTENT_CAUSE not in causes):
+        classified = _cell_causes(cells)
+    named = " ".join(f"{cause} ({_cells(n)}); {advice}." for cause, advice, n in classified)
+    # The delivery failure is the cell failure's consequence only when EVERY
+    # cell failed AND every one of them carries an actionable class; one
+    # unexplained cell keeps it a cause of its own.
+    if (classified and cells and all(c.get("status") != "ok" for c in cells)
+            and sum(n for *_, n in classified) == len(cells)):
+        causes = [c for c in causes if c != dict(STRUCTURAL_CAUSES)[REASON_NOT_DELIVERED]]
     if causes:
         if causes == [PANEL_INCONSISTENT_CAUSE]:
-            return card.NEXT_HUMAN, (
+            text = (
                 f"A human is needed: {PANEL_INCONSISTENT_CAUSE}. A re-run clears a leg that "
                 "failed after its review, not a forged artifact: the same PR content runs again."
             )
-        return card.NEXT_HUMAN, f"A human is needed: {'; '.join(causes)}. A re-run would land the same way."
+        else:
+            text = f"A human is needed: {'; '.join(causes)}. A re-run would land the same way."
+        # A structural cause of its own still needs a human; the cell cause is
+        # named beside it rather than hidden.
+        return card.NEXT_HUMAN, f"{text} Also: {named}" if named else text
+    if named:
+        if any(isinstance(r, str) and r == REASON_HEAD_MOVED for r in reasons or []):
+            return card.NEXT_RELABEL, f"{named} {card.next_relabel_text(label)}"
+        how = card.next_push_text(label)
+        return card.NEXT_PUSH, f"{named} To re-run: {how[:1].lower()}{how[1:]}"
     if any(isinstance(r, str) and r == REASON_HEAD_MOVED for r in reasons or []):
         # The head moved, so the next round reads a commit with no review on it
         # and a relabel alone starts it. Deliberately NOT auto_retry_eligible():
@@ -1893,7 +1966,7 @@ def _review_label(args) -> str:
 
 
 def card_for_none(args, gate: str, reasons: list, threshold: str, threads: list, scope: dict,
-                  blocked_anyway: bool = False) -> int:
+                  blocked_anyway: bool = False, panel=None) -> int:
     """A NONE decision: the card, plus the standing request for changes.
 
     `capped` posts none: the label hands the PR to a human, and no round will
@@ -1916,7 +1989,7 @@ def card_for_none(args, gate: str, reasons: list, threshold: str, threads: list,
     else:
         state, headline, gating = CARD_NO_DECISION, NO_DECISION_HEADLINE, None
         try:
-            nxt, next_text = no_decision_next(reasons, _review_label(args))
+            nxt, next_text = no_decision_next(reasons, _review_label(args), panel)
         except Exception:  # noqa: BLE001 — card.py unloadable: still post the block
             nxt, next_text = CARD_NEXT_PUSH, "Push a commit so the head moves, then re-run the round."
         # BE-19526: the head outran the round, and this PR has a retry left —
@@ -2066,7 +2139,7 @@ def cmd_decide(args) -> int:
         # round used to leave nothing on the PR at all.
         try:
             blocked = gate == GATE_UNTRUSTED and blocking_without_trust(threshold, findings, prior, scope)
-            if card_for_none(args, gate, reasons, threshold, threads, scope, blocked_anyway=blocked):
+            if card_for_none(args, gate, reasons, threshold, threads, scope, blocked_anyway=blocked, panel=panel):
                 rc = 1
         except Exception as e:  # noqa: BLE001 — the withdrawal above already ran; report, don't traceback
             print(f"::error::Could not leave the no-decision block or card: {annotation_cause(e, 'unknown error')}")
