@@ -227,6 +227,58 @@ comments post under the bot and approver identities. The wording is all that
 changes — the round still withholds, the same cells are tolerated, and
 auto-retry decides exactly as without the field.
 
+### Operator alert: one notice per Cursor limit event
+
+A shared Cursor team-account cap fails every cell on every PR until it resets,
+and the start/complete DMs reach only PR authors, who cannot lift it. The
+**Limit alert** job (its own job: `SLACK_BOT_TOKEN` must not share one with the
+judge agent in `consolidate`) downloads the panel's findings artifacts and runs
+[`limit-alert.py`](limit-alert.py). When any cell's `error_class` is
+`usage_limit` or `billing`, it picks one event (`usage_limit` first) and the key
+`cursor-review-limit-alert-<class>-<window>`, where the window is the
+`error_reset` date (`Dec 1 UTC` resolved to `2026-12-01`, or an ISO time's date)
+or, with no usable reset, the current UTC month (`2026-11`). A reset more than
+62 days out or more than a day past falls back to the month. The key is looked
+up with `actions/cache/restore` `lookup-only`; on a miss ONE notice goes to the
+optional `SLACK_ALERT_CHANNEL` via `chat.postMessage`, and `actions/cache/save`
+stores the key only once Slack accepted it. Every limit run writes the
+classified cause to the job summary; with the channel or token unset that is
+all it does. Never a DM, and every delivery step (download, classify, lookup,
+send, marker, save) is `continue-on-error`. The `workflows_ref` guard and the
+assets checkout are not, so a bad pin still fails the job. Within the chosen
+class a dated window beats the month fallback, earliest date first.
+
+Limits, stated plainly:
+
+- **Per repo, not fleet-wide.** The Actions cache is scoped to the caller repo
+  and the run's ref. A `pull_request_target` caller runs on the base branch,
+  whose cache every PR's run reads, so it alerts once per repo per event. A
+  `pull_request` caller saves into each PR's own merge-ref scope, so it alerts
+  once per PR per event. N enrolled repos hitting one shared cap send N alerts.
+- **Racy.** Two runs that both look up before either saves both send.
+- **Forgeable.** `error_class` / `error_reset` come from model-writable
+  artifacts (see [above](#why-a-cursor-cell-failed-error_class)), so a
+  prompt-injected cell can trigger a false alert for every window it can name:
+  each class times about 64 believable dates plus the month fallback, on the
+  order of 130 per cache scope (and unbounded across PRs for a `pull_request`
+  caller). The message is built from the validated class, a re-rendered date
+  and a cell count only — never the `error` excerpt — and tells the reader to
+  confirm in the run log.
+- **A forged alert can suppress the real one.** The fake record caches the
+  very key a genuine cap in that window builds, so the real event then hits
+  the cache and is not re-sent. A cache hit therefore emits a `::warning::`
+  annotation on the run naming the key, not only a summary line; whoever opens
+  a failed run still sees the cap.
+- **Not with `byok`.** The job is skipped when `byok` is on: the key is then
+  the PR author's own, its cap is theirs rather than a repo-wide outage, and a
+  key deduped only by class and window would hide another author's event.
+- **Channel ids only.** `SLACK_ALERT_CHANNEL` must be a `C…` or `G…` id; a
+  `D…`, `U…` or `W…` id (which `chat.postMessage` would deliver as a DM) is
+  refused. A `G…` id can also be a multi-person DM, so `conversations.info`
+  must then confirm `is_im` and `is_mpim` are both false; a lookup that fails
+  (missing scope included) sends nothing. The bot needs `channels:read` for a
+  public channel or `groups:read` for a private one.
+
 ### Delivery, the body-only fallback, and a throttled POST
 
 The review reaches the PR as one `POST /pulls/{n}/reviews`. When GitHub rejects that request over an inline position, the run retries **once** without anchors — the same findings as prose, in one body-only review — and when even that fails, or the run's token cannot write to the PR at all, the review is written to the job summary instead so the findings are never lost outright. A nonzero response is not proof nothing was written, though: GitHub answers a rate limit, a secondary rate limit or abuse detection with **429 or 403** as readily on a request it went on to *serve* as on one it refused. So before the retry the run asks the PR whether the first review actually landed. A confirmed **present** answer is reported as delivered and nothing more is written; a confirmed **absent** posts the fallback.
@@ -326,6 +378,7 @@ the consolidated review's panel table. See [Panel integrity](#panel-integrity).
 | [`auto-approve.py`](auto-approve.py) | Opt-in auto-approve (`approve_max_severity`): `decide` (in `post-review`) approves / requests changes / reaches no decision (withdrawing its own earlier approvals and leaving one standing REQUEST_CHANGES with the reasons and the next step, replaced by the next no-decision round and dismissed by the next approving one; none on a `capped` round, which withdraws the earlier one) per its fail-closed rules, then writes cursor-approve's status card for the outcome (via [`../cursor-approve/card.py`](../cursor-approve/card.py); no card for an author `approve_authors` does not list), and every review it posts links that card (on a PR's first round it creates a pending card just before the review, since a review cannot be edited to add the link later); `dismiss-stale` (the **Dismiss stale auto-approval** job) withdraws the bot's own approvals that are stale against the PR's live head and base (a push, a reopen, a retarget) — and every one of them while the PR carries `skip-cursor-review` or `needs-human-review` — plus its own standing REQUEST_CHANGES while the PR carries either label (re-read after the reviews are listed) or `approve_max_severity` is empty (then only once none of its approvals still stands), on every event of an open PR, whether or not `approve_max_severity` is still set (with `carry_forward_unchanged_diff`, it first re-approves the live head of a PR whose own changes are still the ones a round reviewed, from the merge base that approval recorded: `decide` and `approve-external` record it only when the compare API and the round's sentinel agree, `approval_merge_base`); `round-cap` (the **Round cap** job, ahead of the panel) enforces `max_rounds`. On an APPROVE that survived its post-write re-check, `decide` also resolves (re-reading each first) and then replies on the posting identity's own at-or-below-threshold threads nobody else commented in (nothing, if any live thread is above the threshold); [`build-ledger.py`](build-ledger.py) never counts that reply as an answer. `decide` also writes the `approve_gate` output, and `round-cap` feeds the `round` and `max_rounds` outputs. Reads open-thread severity through `gate-unresolved.py`'s query. See [`docs/callers/cursor-review.md`](../../docs/callers/cursor-review.md#auto-approve). |
 | [`gate-unresolved.py`](gate-unresolved.py) | The opt-in blocking gate (`blocking: true` → the **Blocking gate** job): queries the PR's review threads and exits non-zero while any cursor-review finding thread is unresolved and non-outdated. Dropped from `cursor-review.yml` by accident in #31 and restored by BE-4691 — see [the blocking section](#optional-make-the-review-blocking). Double-billed: [`build-ledger.py`](build-ledger.py) also imports it for `CONSOLIDATED_MARKER`, the paging `reviewThreads` GraphQL query and the `iter_threads` / `is_cursor_thread` helpers, so the gate and the ledger can never disagree about which threads are ours. |
 | [`slack-notify.sh`](slack-notify.sh) | Sends the start/complete Slack DMs to the triggerer (no-ops without a token). |
+| [`limit-alert.py`](limit-alert.py) | The **Limit alert** job: `plan` reads the panel's findings artifacts and, when a cell's `error_class` is `usage_limit` / `billing`, emits the dedup key `cursor-review-limit-alert-<class>-<window>`; `send` writes the cause to the job summary and, on a cache miss, posts ONE notice to `SLACK_ALERT_CHANNEL`. Builds every line from validated class / date parts, never the `error` excerpt; exits 0 on anything. See [Operator alert](#operator-alert-one-notice-per-cursor-limit-event). |
 | [`install-cursor-cli.sh`](install-cursor-cli.sh) | Installs the Cursor agent CLI from the versioned, sha256-pinned release artifact — not `curl cursor.com/install \| bash`. Used by all three CLI-using jobs; the pin (`CURSOR_CLI_VERSION` / `CURSOR_CLI_SHA256`) lives in `cursor-review.yml`'s top-level `env:`, mirrored in `cursor-axis-base.yml`'s (cursor-approve's suite asserts they match); the weekly `bump-cursor-cli-pin.yml` moves both together. |
 | [`build-ledger.py`](build-ledger.py) | Builds the **prior-review ledger** — what earlier rounds raised on this PR and how the author answered — and splices it into the panel/judge prompts. Untrusted prose is defanged twice over: fence-opening lines are rewritten, and continuation lines of quoted prose are prefixed ` |` so no imported text can sit at a field's indent and forge one. Also the prompt splicer, so the no-ledger path is byte-identical to the pre-ledger prompt. |
 | [`fence-diff.py`](fence-diff.py) | Wraps the reviewed diff (plus the incremental hunks, and the judge's panel-findings block) in `=== BEGIN/END DIFF <nonce> ===` fences. The diff is attacker-authored PR bytes, so static literal fences are not a control; the nonce is what a PR cannot forge. Each prompt-build step mints its OWN nonce (`mint`), into a shell variable rather than a step `env:` or job output — Actions dumps a step's env map into the public run log, and a per-prompt value means a leak in one job cannot forge a fence in another. Copies the body through **byte for byte** — it never defangs or normalizes the payload. |
@@ -395,6 +448,7 @@ jobs:
     secrets:
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
       SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}   # optional
+      SLACK_ALERT_CHANNEL: ${{ secrets.SLACK_ALERT_CHANNEL }}   # optional
 ```
 
 **2. Configure secrets and (optionally) variables** on the calling repo:
@@ -404,7 +458,8 @@ jobs:
 | Secret | `CURSOR_API_KEY` | **yes** | Bills the panel + judge `cursor-agent` calls. |
 | Secret | `OPENAI_API_KEY` | no | Only with `openai_direct_model`: bills the optional direct-OpenAI cells. Use a project-scoped service-account key with a spend limit. |
 | Secret | `ANTHROPIC_API_KEY` | no | Only with `anthropic_direct_model` or `judge_direct_model`: bills the optional direct-Anthropic cells and direct judge. Use a key scoped to its own Anthropic workspace with a spend limit, never a personal key. A key that hits that limit falls back to Cursor for the run (see `anthropic_direct_model`). |
-| Secret | `SLACK_BOT_TOKEN` | no | Enables start/complete DMs to the triggerer. |
+| Secret | `SLACK_BOT_TOKEN` | no | Enables start/complete DMs to the triggerer, and the `SLACK_ALERT_CHANNEL` operator alert. |
+| Secret | `SLACK_ALERT_CHANNEL` | no | A Slack channel id (e.g. `C0123456789`) for ONE operator alert per Cursor usage-limit / billing event — see [Operator alert](#operator-alert-one-notice-per-cursor-limit-event). Needs `SLACK_BOT_TOKEN` (`chat:write`, plus `channels:read` / `groups:read` for the not-a-DM check; bot in the channel). Never a DM. |
 | Variable | `CURSOR_REVIEW_DM_EMAIL_MAP` | no | Maps GitHub logins → emails for Slack DM lookup. |
 
 **3. Trigger a review** by adding the `cursor-review` label to a PR. That's it.

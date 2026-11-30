@@ -54,7 +54,8 @@ Prompts and scripts live in [`.github/cursor-review/`](../../.github/cursor-revi
 | `secrets.CURSOR_API_KEY` | **Required.** Org-level in Comfy-Org. With `byok`, the PR author's own key instead — see [BYOK](#byok). |
 | `secrets.OPENAI_API_KEY` | Optional. Only read when `openai_direct_model` is set; use a project-scoped service-account key with a spend limit. |
 | `secrets.ANTHROPIC_API_KEY` | Optional. Only used when `anthropic_direct_model` or `judge_direct_model` is set; use a key scoped to its own Anthropic workspace with a spend limit, never a personal key. A key that hits that limit falls back to Cursor for the run (see `anthropic_direct_model`). |
-| `secrets.SLACK_BOT_TOKEN` | Optional. Without it the review still posts; only the DMs are skipped. |
+| `secrets.SLACK_BOT_TOKEN` | Optional. Without it the review still posts; only the DMs (and the limit alert) are skipped. |
+| `secrets.SLACK_ALERT_CHANNEL` | Optional. A Slack channel id (e.g. `C0123456789`; the bot needs `chat:write`, `channels:read` for a public or `groups:read` for a private channel, and must be in the channel) that gets ONE alert per Cursor usage-limit / billing event, sent with `SLACK_BOT_TOKEN` — never a DM. Deduped through your repo's Actions cache: once per repo per event under `pull_request_target`, once per PR per event under `pull_request`, and two simultaneous first runs can both alert. A `C…`/`G…` channel id only (a DM or user id is refused, and `conversations.info` must confirm it is not a multi-person DM; an unconfirmed channel gets nothing), and skipped under `byok`. Unset → the cause is written to the **Limit alert** job summary only. See [Operator alert](../../.github/cursor-review/README.md#operator-alert-one-notice-per-cursor-limit-event). |
 | `vars.REVIEW_BOT_APP_ID` + `secrets.BOT_APP_PRIVATE_KEY` | Optional. Posts the review as your App instead of `github-actions[bot]`. |
 | A review label | Default `cursor-review`. Create it in your repo. |
 
@@ -96,6 +97,7 @@ jobs:
     secrets:
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
       SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      SLACK_ALERT_CHANNEL: ${{ secrets.SLACK_ALERT_CHANNEL }}   # optional
       BOT_APP_PRIVATE_KEY: ${{ secrets.BOT_APP_PRIVATE_KEY }}
 ```
 
