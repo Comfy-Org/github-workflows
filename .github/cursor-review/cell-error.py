@@ -13,15 +13,16 @@ WHAT IT READS. The tail of the cell's stderr capture first, then the tail of
 its stdout capture. stderr is where the CLI reports its own failures (and
 where stop-on-submit.py writes its `stop-on-submit:` status lines, which are
 skipped). stdout is the MODEL's text, which the PR under review can steer, so
-from stdout only a line-anchored `<Name>Error: ` line is accepted, alone, with
-no continuation lines.
+from stdout only a line-anchored `<Name>Error: ` line outside a ``` / `~~~`
+fence is accepted, alone, with no continuation lines. Every capture is opened
+O_NOFOLLOW | O_NONBLOCK and read only when it is a regular file.
 
 WHAT IT WRITES. Only when findings.json is a regular file holding a JSON object
 whose `status` is not exactly `"ok"`: `error` becomes a stable, prefixed,
 sanitized message, `error_class` one of ``CLASSES``, and `error_reset` the
-reset hint when the message carried one. An `ok` record is never touched, and
-a log with no recognised error leaves the generic message in place. It also
-prints one `::warning::` naming the class — built from the cell label, the
+reset hint when a usage_limit / billing message carried one. An `ok` record is
+never touched, and a log with no recognised error leaves the generic message in
+place. After the rewrite lands it prints one `::warning::` naming the class — built from the cell label, the
 class and the reset hint only, never from the excerpt.
 
 `RetriableError: [resource_exhausted]` is NOT classified here: that is Cursor's
@@ -89,8 +90,12 @@ PREFIX = {
     "cli_error": "Cursor agent CLI error",
 }
 
+# Only these carry a reset time worth reporting.
+RESET_CLASSES = ("usage_limit", "billing")
+
 MAX_ERROR = 300
 MAX_READ = 256 * 1024
+MAX_REDACT = 4096
 MAX_FINDINGS = 8 * 1024 * 1024
 # stderr only: lines after an error line that still belong to its message (the
 # CLI can wrap one), bounded so a long trace cannot pad the excerpt.
@@ -107,20 +112,26 @@ WRAPPER = "stop-on-submit:"
 
 _USAGE = re.compile(r"usage[ _-]limit|spend(?:ing)?[ _-]limit|usage cap", re.I)
 _BILLING = re.compile(
-    r"billing|payment|credit balance|insufficient[ _](?:quota|credits?|funds)"
-    r"|\b402\b|subscription (?:has )?(?:expired|lapsed|inactive)",
+    # Not a path segment: `.../billing/x.py` is no billing error.
+    r"(?<![/\\])(?:billing|payment)(?![A-Za-z]*[/\\])|credit balance"
+    r"|insufficient[ _](?:quota|credits?|funds)"
+    r"|(?:status|http|code|error)[ :=]*402\b|subscription (?:has )?(?:expired|lapsed|inactive)",
     re.I,
 )
 _AUTH = re.compile(
-    r"\b40[13]\b|unauthori[sz]ed|unauthenticated|forbidden|authentication"
-    r"|invalid[ _-]api[ _-]key|api[ _-]key (?:is )?(?:invalid|missing|revoked)",
+    # A bare 401/403 counts only in an HTTP context: a port (`:403`) or an
+    # amount (`$2,401`) is none.
+    r"(?:status|http|code|error)[ :=]*40[13]\b|unauthori[sz]ed|unauthenticated|forbidden"
+    r"|authentication|invalid[ _-]api[ _-]key|api[ _-]key (?:is )?(?:invalid|missing|revoked)",
     re.I,
 )
 
 _FIRST_OF_MONTH = re.compile(r"resets? on the 1st of (?:the|each|every) month", re.I)
-# The gate's direct-Anthropic probe keeps the same shape of reset time.
+# The gate's direct-Anthropic probe keeps the same shape of reset time. Read
+# only for a usage_limit / billing message: an auth error's timestamp (`token
+# expired at ...`) is no reset.
 _ISO_RESET = re.compile(
-    r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T| at )[0-9]{2}:[0-9]{2}(?::[0-9]{2})?"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T| at )[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,9})?)?"
     r"(?: ?UTC|Z|[+-][0-9]{2}:?[0-9]{2})?"
 )
 
@@ -128,7 +139,11 @@ _REDACTIONS = (
     (re.compile(r"\bBearer\s+\S+", re.I), "Bearer <redacted>"),
     (
         re.compile(
-            r"\b(authorization|x-api-key|api[_-]?key|token)(\s*[:=]\s*)\S+", re.I
+            # An auth scheme (`Basic`, `Digest`, ...) is redacted WITH its
+            # credential, not left in front of it.
+            r"\b(authorization|x-api-key|api[_-]?key|token)(\s*[:=]\s*)"
+            r"(?:(?:basic|digest|token|bearer|negotiate|ntlm|apikey)\s+)?\S+",
+            re.I,
         ),
         r"\1\2<redacted>",
     ),
@@ -137,8 +152,8 @@ _REDACTIONS = (
     # A provider message can name the organization it is billing; the gate's
     # probe withholds that, and so does this — best effort, over the shapes a
     # name arrives in: `organization: X` / `org_id=X` (a quoted X redacted
-    # whole), a quoted name after the word, and an `org-...` id. A bare word after "organization" is left
-    # alone: "This organization has been disabled" names nobody.
+    # whole), a quoted name after the word, and an `org-...` id. A bare word
+    # after "organization" is left alone: "This organization has been disabled" names nobody.
     (
         re.compile(
             r"\b(organi[sz]ation|org|team|workspace)((?:[ _-]?(?:id|name))?\s*[:=]\s*)"
@@ -184,9 +199,17 @@ def candidates(text: str, trusted: bool) -> list:
     """
     lines = text.splitlines()
     found = []
+    fenced = False
     for i, line in enumerate(lines):
         # stdout is anchored at column 0 exactly; stderr tolerates indentation.
         line = line.strip() if trusted else line.rstrip()
+        if not trusted and line.startswith(("```", "~~~")):
+            # A model's prose review quotes code from the diff in fences; an
+            # `Error: ` line in there is the diff's, not the CLI's.
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
         if not line or line.startswith(WRAPPER) or TRANSIENT.search(line):
             continue
         if not (ANCHORED.match(line) or (trusted and BARE.match(line))):
@@ -197,7 +220,9 @@ def candidates(text: str, trusted: bool) -> list:
                 extra = extra.strip()
                 if (
                     not extra
-                    or extra.startswith((WRAPPER, "at "))
+                    # `::` is stop-on-submit.py's own retry warning.
+                    or extra.startswith((WRAPPER, "at ", "::"))
+                    or TRANSIENT.search(extra)
                     or ANCHORED.match(extra)
                     or BARE.match(extra)
                 ):
@@ -242,16 +267,38 @@ def render(kind: str, message: str, reset: str, key: str) -> str:
     head = PREFIX[kind] + (f" (resets {reset})" if reset else "")
     if holds_key(message, key):
         return f"{head}: (excerpt withheld: it contains the Cursor API key or part of one)"
+    if len(message) > MAX_REDACT:
+        # Bound the regex work on a 256 KiB line; the output is capped at
+        # MAX_ERROR anyway. Cut at a space so no token is left half-redactable.
+        message = message[:MAX_REDACT].rsplit(" ", 1)[0]
     full = sanitize(f"{head}: {redact(message)}", MAX_ERROR)
     if holds_key(full, key):
         return f"{head}: (excerpt withheld: it contains the Cursor API key or part of one)"
     return full
 
 
+def open_regular(path: str, limit: int):
+    """A binary file object for a regular file at most ``limit`` bytes, or None.
+
+    One `open` with O_NOFOLLOW | O_NONBLOCK, then `fstat` on that descriptor:
+    the agent can still write here, and a symlink swapped in after a check or a
+    FIFO that would hang the step is refused instead of followed or waited on.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
+
+
 def read_tail(path: str) -> str:
     """The last ``MAX_READ`` bytes as text, or '' when unreadable."""
     try:
-        with open(path, "rb") as f:
+        f = open_regular(path, float("inf"))
+        if f is None:
+            return ""
+        with f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
             start = max(0, size - MAX_READ)
@@ -269,11 +316,11 @@ def read_tail(path: str) -> str:
 def load_record(path: str):
     """The findings object, or None: only a regular file, bounded, a JSON dict."""
     try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FINDINGS:
+        f = open_regular(path, MAX_FINDINGS)
+        if f is None:
             return None
-        with open(path, encoding="utf-8") as f:
-            record = json.load(f)
+        with f:
+            record = json.loads(f.read(MAX_FINDINGS + 1).decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
     return record if isinstance(record, dict) else None
@@ -305,12 +352,7 @@ def run(args, now: datetime.datetime) -> None:
         print(f"cell-error: no recognised CLI error for {label}; generic error kept")
         return
     kind, message = found
-    reset = reset_hint(message, now)
-    # The warning is built from the label, the class and the reset only: all
-    # three are ours or regex-shaped, so no excerpt text reaches a command.
-    note = f" (resets {sanitize(reset, 40)})" if reset else ""
-    print(f"::warning::Reviewer cell {label} failed with a Cursor {kind} error{note}; "
-          "its findings artifact carries the sanitized cause.")
+    reset = reset_hint(message, now) if kind in RESET_CLASSES else ""
     if record is None:
         print(f"cell-error: {label}: findings.json is missing or not a JSON object; not rewritten")
         return
@@ -321,6 +363,12 @@ def run(args, now: datetime.datetime) -> None:
     else:
         record.pop("error_reset", None)
     write_record(args.findings, record)
+    # Only now is "the artifact carries the cause" true. The warning is built
+    # from the label, the class and the reset only: all three are ours or
+    # regex-shaped, so no excerpt text reaches a command.
+    note = f" (resets {record['error_reset']})" if reset else ""
+    print(f"::warning::Reviewer cell {label} failed with a Cursor {kind} error{note}; "
+          "its findings artifact carries the sanitized cause.")
     print(f"cell-error: {label}: {record['error']}")
 
 

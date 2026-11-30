@@ -172,20 +172,22 @@ the job log's `=== Stderr ===` dump. The `review` job's **Classify cell error**
 step runs [`cell-error.py`](cell-error.py) after `Run cursor review` and before
 the upload. Only when `findings.json` is a JSON object whose `status` is not
 `ok`, and its stderr (or, failing that, a line-anchored `<Name>Error: ` line of
-its stdout) carries a recognised CLI error, it rewrites three fields:
+its stdout, outside a fenced code block) carries a recognised CLI error, it
+rewrites three fields:
 
 | Field | Contract |
 |---|---|
 | `error` | `<prefix>[ (resets <reset>)]: <excerpt>` — the prefix is one of `Cursor usage limit reached`, `Cursor billing error`, `Cursor authentication failed`, `Cursor agent CLI error`; the excerpt is sanitized with `agent-error.py`'s `sanitize` (disallowed characters replaced, `::` / `##[` broken, one line) after tokens, auth headers, emails and organization names are redacted, and withheld outright when it holds any 16-char slice of the step's `CURSOR_API_KEY`. At most 300 characters. |
-| `error_class` | `usage_limit`, `billing`, `auth` (401/403, unauthorized, invalid API key) or `cli_error` (any other recognised `...Error:` line). |
-| `error_reset` | Present only when the message gave one: `Mon 1 UTC` (the next first of the month, for "resets on the 1st of the month (UTC)") or the ISO time the message quoted. |
+| `error_class` | `usage_limit`, `billing`, `auth` (a 401/403 after `status` / `HTTP` / `code` / `Error:`, unauthorized, invalid API key) or `cli_error` (any other recognised `...Error:` line). |
+| `error_reset` | Present only on a `usage_limit` or `billing` message that gave one: `Mon 1 UTC` (the next first of the month, for "resets on the 1st of the month (UTC)") or the ISO time the message quoted. |
 
 Nothing parses → the generic message stays, and no `error_class` is added. An
 `ok` record is never touched. Cursor's transient `RetriableError:
 [resource_exhausted]` is deliberately not one of these classes: `stop-on-submit.py`
-retries and warns about it. The step also prints one `::warning::` naming the
-cell and the class (never the excerpt), exits 0 on anything, and changes no
-verdict — the leg still goes red in `Fail the leg when the cell did not submit`,
+retries and warns about it. Once the rewrite has landed, the step also prints one `::warning::`
+naming the cell and the class (never the excerpt). It runs only when the
+trusted assets checkout succeeded (never a PR-authored copy), exits 0 on
+anything and changes no verdict — the leg still goes red in `Fail the leg when the cell did not submit`,
 and `status` stays `error`.
 
 **These fields are forgeable.** The cell's agent runs `--trust` with shell access

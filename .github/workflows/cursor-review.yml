@@ -3663,6 +3663,7 @@ jobs:
         # pinned via workflows_ref) — never from the PR checkout, so a
         # malicious PR can't rewrite the prompt to exfiltrate the diff or
         # smuggle instructions to the model.
+        id: cursor_review_assets
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Comfy-Org/github-workflows
@@ -3930,7 +3931,12 @@ jobs:
         # record, never changes pass/fail — the leg check below still reds the
         # leg — and is FORGEABLE by a prompt-injected cell, so nothing may
         # widen an approval on it. Before the upload, so the artifact carries it.
-        if: always()
+        #
+        # Gated on the assets checkout having SUCCEEDED, not bare always(): if
+        # it was skipped or failed, `$CURSOR_REVIEW_ASSETS` can resolve inside
+        # the PR-authored head checkout, and this step would run a PR's own
+        # `cell-error.py` with the Cursor key in its env.
+        if: always() && steps.cursor_review_assets.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         env:

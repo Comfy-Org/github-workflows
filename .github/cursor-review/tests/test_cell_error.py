@@ -385,5 +385,89 @@ class SanitizeTest(CellCase):
         self.assertIn("withheld", record["error"])
 
 
+
+class ReviewRoundTest(CellCase):
+    """The review panel's round on the first cut of this script."""
+
+    def test_auth_scheme_is_redacted_with_its_credential(self):
+        cell = self.cell(stderr="AuthenticationError: 401 Authorization: Basic Zm9vOmJhcg==\n")
+        cell.run()
+        error = cell.record()["error"]
+        self.assertNotIn("Zm9vOmJhcg", error)
+        self.assertNotIn("Basic", error)
+
+    def test_status_codes_need_an_http_context(self):
+        self.assertEqual(cell_error.classify("ConnectError: ECONNREFUSED 10.0.0.1:403"), "cli_error")
+        self.assertEqual(cell_error.classify("ValueError: amount $2,401 out of range"), "cli_error")
+        self.assertEqual(
+            cell_error.classify("FileNotFoundError: /src/billing/x.py"), "cli_error"
+        )
+        self.assertEqual(cell_error.classify("HttpError: status 401"), "auth")
+        self.assertEqual(cell_error.classify("AuthError: 403"), "auth")
+        self.assertEqual(
+            cell_error.classify("PaymentRequiredError: renew to continue"), "billing"
+        )
+
+    def test_fenced_stdout_is_ignored(self):
+        cell = self.cell(raw="My review:\n```\nActionRequiredError: usage limit reached\n"
+                             "TypeError: Cannot read properties of undefined\n```\n")
+        out = cell.run()
+        self.assertEqual(cell.record(), SEED)
+        self.assertNotIn("::warning::", out)
+
+    def test_auth_timestamp_is_no_reset(self):
+        cell = self.cell(stderr="AuthenticationError: token expired at 2026-11-29T00:00:00Z\n")
+        out = cell.run()
+        self.assertNotIn("error_reset", cell.record())
+        self.assertNotIn("resets", out)
+
+    def test_iso_reset_keeps_fractional_seconds(self):
+        now = datetime.datetime(2026, 11, 30, tzinfo=datetime.timezone.utc)
+        self.assertEqual(
+            cell_error.reset_hint("resets at 2026-12-01T00:00:00.123Z", now),
+            "2026-12-01T00:00:00.123Z",
+        )
+
+    def test_no_warning_when_findings_is_not_rewritten(self):
+        cell = self.cell(stderr=fixture("cursor-agent-auth-stderr.txt"), record="[1, 2]")
+        out = cell.run()
+        self.assertNotIn("::warning::", out)
+        self.assertIn("not rewritten", out)
+
+    def test_continuation_stops_at_the_retry_warning(self):
+        stderr = ("ActionRequiredError: usage limit reached\n"
+                  "::warning::Reviewer cell x: attempt 1/3 failed with Cursor's "
+                  "retriable error [resource_exhausted] (exit 1); retrying in 30s\n")
+        cell = self.cell(stderr=stderr)
+        cell.run()
+        error = cell.record()["error"]
+        self.assertNotIn("resource_exhausted", error)
+        self.assertNotIn("attempt 1/3", error)
+
+    def test_a_long_line_is_bounded_before_redaction(self):
+        line = "ConnectError: " + ("a" * cell_error.MAX_READ) + "\n"
+        cell = self.cell(stderr=line)
+        cell.run()
+        self.assertLessEqual(len(cell.record()["error"]), cell_error.MAX_ERROR)
+
+    def test_fifo_capture_does_not_hang(self):
+        cell = self.cell()
+        os.remove(cell.stderr)
+        os.mkfifo(cell.stderr)
+        cell.run()
+        self.assertEqual(cell.code, 0)
+        self.assertEqual(cell.record(), SEED)
+
+    def test_symlinked_capture_is_not_followed(self):
+        cell = self.cell()
+        target = os.path.join(cell.dir.name, "elsewhere.txt")
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("AuthenticationError: 401\n")
+        os.remove(cell.stderr)
+        os.symlink(target, cell.stderr)
+        cell.run()
+        self.assertEqual(cell.record(), SEED)
+
+
 if __name__ == "__main__":
     unittest.main()
