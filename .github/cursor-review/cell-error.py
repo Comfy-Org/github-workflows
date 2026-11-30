@@ -111,7 +111,9 @@ ANCHORED = re.compile(r"^([A-Z][A-Za-z0-9]*Error): \S")
 BARE = re.compile(r"^(?:[Ee]rror|ERROR): \S")
 TRANSIENT = re.compile(r"\bRetriableError\b|\[resource_exhausted\]")
 WRAPPER = "stop-on-submit:"
-FENCE = re.compile(r"^(?:`{3,}|~{3,})")
+# As in CommonMark, a fence may be indented by up to three spaces; group 1 is
+# the marker run itself.
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 _USAGE = re.compile(r"usage[ _-]limit|spend(?:ing)?[ _-]limit|usage cap", re.I)
 _BILLING = re.compile(
@@ -218,12 +220,12 @@ def candidates(text: str, trusted: bool) -> list:
             # with nothing after it, closes the fence.
             run = FENCE.match(line)
             if fence:
-                if run and run.group(0)[0] == fence[0] and len(run.group(0)) >= len(fence) \
-                        and line == run.group(0):
+                if run and run.group(1)[0] == fence[0] and len(run.group(1)) >= len(fence) \
+                        and run.end() == len(line):
                     fence = ""
                 continue
             if run:
-                fence = run.group(0)
+                fence = run.group(1)
                 continue
         if not line or line.startswith(WRAPPER) or TRANSIENT.search(line):
             continue

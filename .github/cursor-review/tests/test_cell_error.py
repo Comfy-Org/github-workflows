@@ -442,6 +442,26 @@ class ReviewRoundTest(CellCase):
         self.assertEqual(cell.record(), SEED)
         self.assertNotIn("::warning::", out)
 
+    def test_indented_fence_is_recognised(self):
+        # CommonMark allows up to three spaces before an opening fence.
+        cell = self.cell(raw="Review:\n  ```\nActionRequiredError: usage limit reached\n  ```\n")
+        out = cell.run()
+        self.assertEqual(cell.record(), SEED)
+        self.assertNotIn("::warning::", out)
+
+    def test_indented_close_ends_the_fence(self):
+        cell = self.cell(raw="```\nx\n   ```\nActionRequiredError: usage limit reached\n")
+        cell.run()
+        self.assertEqual(cell.record()["error_class"], "usage_limit")
+
+    def test_four_space_indent_is_not_a_fence(self):
+        # Four spaces make an indented code line, not a fence: it neither opens
+        # nor closes one.
+        cell = self.cell(raw="```\n    ```\nActionRequiredError: usage limit reached\n```\n")
+        out = cell.run()
+        self.assertEqual(cell.record(), SEED)
+        self.assertNotIn("::warning::", out)
+
     def test_error_after_a_matched_close_is_classified(self):
         cell = self.cell(raw="````\n```\n````  \nActionRequiredError: usage limit reached\n")
         cell.run()
