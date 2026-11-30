@@ -1,0 +1,4 @@
+RetriableError: [resource_exhausted] Error
+::warning::Reviewer cell adversarial/claude-opus-5-5: attempt 1/3 failed with Cursor's retriable error [resource_exhausted] (exit 1); retrying in 30s
+ActionRequiredError: Monthly additional usage limit reached You've reached your $17,500 monthly additional usage limit. Your remaining prepaid credits are still available, but can't be used until you raise this limit or it resets on the 1st of the month (UTC).
+    at ActionRequiredError.fromResponse (/home/runner/.local/share/cursor-agent/versions/2026.11.20/index.js:1:20431)

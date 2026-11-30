@@ -3920,6 +3920,31 @@ jobs:
           # A signalled step still fails as one, as it did before the wrapper.
           if [ -n "$CURSOR_SIGNALLED" ]; then exit "$CURSOR_EXIT"; fi
 
+      - name: Classify cell error
+        # A cell that hit a usage limit, a billing or an auth error used to
+        # upload only the generic pre-seeded `error`; the cause sat in the log
+        # above. cell-error.py reads that stderr (then stdout, anchored lines
+        # only), and ONLY when findings.json is not `status: ok` writes a
+        # sanitized, prefixed `error` plus `error_class` / `error_reset` into
+        # it, and one `::warning::` naming the class. Never touches an ok
+        # record, never changes pass/fail — the leg check below still reds the
+        # leg — and is FORGEABLE by a prompt-injected cell, so nothing may
+        # widen an approval on it. Before the upload, so the artifact carries it.
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          # Only so an excerpt holding a slice of the key is withheld.
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          MODEL: ${{ matrix.model }}
+          REVIEW_TYPE: ${{ matrix.review_type }}
+        run: |
+          python3 "$CURSOR_REVIEW_ASSETS/cell-error.py" \
+            --cell "$REVIEW_TYPE/$MODEL" \
+            --stderr /tmp/review-stderr.txt \
+            --raw /tmp/review-raw.txt \
+            --findings /tmp/findings-out/findings.json || true
+
       - name: Show structured findings
         if: always()
         run: |
