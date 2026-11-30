@@ -190,10 +190,16 @@ def collect(panel_dir: str, now: datetime.datetime) -> list:
 
 
 def pick(events: list):
-    """The ONE event this run alerts on, and how many cells reported it."""
+    """The ONE event this run alerts on, and how many cells reported it.
+
+    Within the winning class a dated window beats the month fallback (`2026-11`
+    would otherwise sort before `2026-11-20`), so one undated cell cannot hide a
+    reported reset or mint a second key for the same event; the earliest date
+    breaks ties.
+    """
     if not events:
         return None
-    kind, window, _ = min(events, key=lambda e: (ALERT_CLASSES.index(e[0]), e[1]))
+    kind, window, _ = min(events, key=lambda e: (ALERT_CLASSES.index(e[0]), len(e[1]) != 10, e[1]))
     cells = sum(1 for e in events if e[0] == kind and e[1] == window)
     return kind, window, cells
 

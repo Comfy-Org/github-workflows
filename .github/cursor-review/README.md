@@ -213,7 +213,10 @@ up with `actions/cache/restore` `lookup-only`; on a miss ONE notice goes to the
 optional `SLACK_ALERT_CHANNEL` via `chat.postMessage`, and `actions/cache/save`
 stores the key only once Slack accepted it. Every limit run writes the
 classified cause to the job summary; with the channel or token unset that is
-all it does. Never a DM, and every step is `continue-on-error`.
+all it does. Never a DM, and every delivery step (download, classify, lookup,
+send, marker, save) is `continue-on-error`. The `workflows_ref` guard and the
+assets checkout are not, so a bad pin still fails the job. Within the chosen
+class a dated window beats the month fallback, earliest date first.
 
 Limits, stated plainly:
 

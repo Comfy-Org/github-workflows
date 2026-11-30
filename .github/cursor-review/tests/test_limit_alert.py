@@ -194,6 +194,24 @@ class DedupSequenceTest(unittest.TestCase):
                 self.assertEqual(plan.outputs["window"], "2026-12-01")
                 self.assertEqual(plan.outputs["cells"], "2")
 
+    def test_a_dated_window_beats_the_month_fallback(self):
+        # An undated cell must not hide a reported reset: the key stays the
+        # dated one whether or not the undated cell is in this run's panel.
+        with tempfile.TemporaryDirectory() as panel:
+            write_cell(panel, "a", limit(reset="2026-12-03T00:00Z"))
+            write_cell(panel, "b", limit())
+            with Run(["plan", "--panel-dir", panel]) as plan:
+                self.assertEqual(plan.outputs["window"], "2026-12-03")
+                self.assertEqual(plan.outputs["cells"], "1")
+        self.assertNotIn("no reset date", limit_alert.describe("usage_limit", "2026-12-03", 1))
+
+    def test_earliest_date_breaks_ties(self):
+        with tempfile.TemporaryDirectory() as panel:
+            write_cell(panel, "a", limit(reset="2026-12-15T00:00Z"))
+            write_cell(panel, "b", limit(reset="Dec 1 UTC"))
+            with Run(["plan", "--panel-dir", panel]) as plan:
+                self.assertEqual(plan.outputs["window"], "2026-12-01")
+
     def test_no_limit_cell_means_no_alert(self):
         with tempfile.TemporaryDirectory() as panel:
             write_cell(panel, "a", {"status": "error", "error_class": "auth"})
