@@ -80,6 +80,7 @@ _FALLBACK_CAUSE = {
     "usage_limit": "Cursor usage limit reached",
     "billing": "Cursor billing error",
 }
+_CLASS_NAME = re.compile(r"[a-z_]{1,32}")
 
 
 def _load_cell_error():
@@ -98,18 +99,29 @@ def _load_cell_error():
 
 
 def _vocabulary(module):
-    """(classes, cause) as cell-error.py spells them, else the fallback pair.
+    """(ALERT_CLASSES, cause) as cell-error.py spells them, else the fallback pair.
 
     Both halves come from the same place or neither does, so the alert can
     never name a class the artifact does not write. Order is the writer's —
     ``pick`` reads it as the precedence, usage_limit before billing.
     """
-    try:
-        classes = tuple(module.RESET_CLASSES)
-        cause = {kind: module.PREFIX[kind] for kind in classes}
-    except Exception:  # noqa: BLE001 — see `_load_cell_error`
+    if module is None:
         return _FALLBACK_CLASSES, dict(_FALLBACK_CAUSE)
-    if not classes or not all(isinstance(kind, str) and isinstance(cause[kind], str) for kind in classes):
+    try:
+        classes = tuple(module.ALERT_CLASSES)
+        cause = {kind: module.PREFIX[kind] for kind in classes}
+    except Exception as e:  # noqa: BLE001 — see `_load_cell_error`
+        print(f"cell-error.py has no usable alert vocabulary; alerting on the built-in classes: {e}",
+              file=sys.stderr)
+        return _FALLBACK_CLASSES, dict(_FALLBACK_CAUSE)
+    # A class name reaches `$GITHUB_OUTPUT`, the cache key and `::warning::`
+    # lines, so it must stay as inert as the literals it replaced.
+    if not classes or not all(
+        isinstance(kind, str) and _CLASS_NAME.fullmatch(kind) and isinstance(cause[kind], str)
+        for kind in classes
+    ):
+        print("cell-error.py's alert vocabulary is malformed; alerting on the built-in classes",
+              file=sys.stderr)
         return _FALLBACK_CLASSES, dict(_FALLBACK_CAUSE)
     return classes, cause
 
