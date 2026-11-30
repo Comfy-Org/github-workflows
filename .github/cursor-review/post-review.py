@@ -12,7 +12,8 @@ Findings file shape:
             ...
         ],
         "panel": [
-            {"model": str, "review_type": str, "status": "ok"|"error"},
+            {"model": str, "review_type": str, "status": "ok"|"error",
+             "error_class"?: str, "error_reset"?: str, "error"?: str},
             ...
         ]
     }
@@ -2434,6 +2435,20 @@ def render_findings_markdown(review_body: str, comments: list[dict]) -> str:
     return md
 
 
+def _load_cell_error():
+    """cell-error.py, which writes a Cursor cell's `error_class`, for reading it
+    back — or None, and the summary then reads as it did before the field."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cell-error.py")
+        spec = importlib.util.spec_from_file_location("cell_error", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception as e:  # noqa: BLE001 - a missing label never costs the review
+        print(f"Could not load cell-error.py; failed cells are labelled by status only: {e}", file=sys.stderr)
+        return None
+
+
 def build_panel_summary(panel: list[dict]) -> str:
     if not panel:
         return ""
@@ -2441,16 +2456,36 @@ def build_panel_summary(panel: list[dict]) -> str:
     failed = [c for c in panel if c.get("status") != "ok"]
     parts = [f"_Panel: {ok}/{len(panel)} reviewers contributed findings._"]
     if failed:
+        cell_error = _load_cell_error()
+
+        # A Cursor cell that failed on a recognised CLI error is labelled by its
+        # class (cell-error.py's `error_class`, re-validated on read); any other
+        # by its status.
+        def state(c):
+            kind = cell_error.cell_class(c) if cell_error else ""
+            return cell_error.CLASS_LABEL[kind] if kind else c.get("status", "?")
+
         # A direct-API cell (counted only when it replaces the Cursor OpenAI
         # lane) is named with its backend, so a reader can tell it from a
         # Cursor cell of the same model id.
         names = ", ".join(
             f"{c.get('model','?')}:{c.get('review_type','?')} "
-            f"({'direct, ' if c.get('direct') is True else ''}{c.get('status','?')})"
+            f"({'direct, ' if c.get('direct') is True else ''}{state(c)})"
             for c in failed
         )
         parts.append(f"_Reviewers that did not contribute: {names}_")
+        # One line per distinct cause, so six cells on one usage limit print one.
+        # Built from fixed sentences and a shape-checked reset only: the cell's
+        # own `error` text never reaches the review.
+        for cause, advice, n in cell_error.actionable_causes(failed) if cell_error else []:
+            parts.append(f"_⚠️ {n} {'reviewer' if n == 1 else 'reviewers'}: {cause}; {advice}._")
     return "\n\n".join(parts)
+
+
+def panel_cause_known(panel: list[dict]) -> bool:
+    """True when a failed cell carries a cause the panel summary names."""
+    cell_error = _load_cell_error()
+    return bool(cell_error and cell_error.actionable_causes(panel))
 
 
 def normalize_comments(
@@ -3116,8 +3151,8 @@ def main():
             body_text = (
                 f"{header}\n\n⚠️ **Panel did not produce any findings.**\n\n"
                 "Every reviewer in the matrix failed to contribute — see the "
-                "panel summary for which cells errored, and the run logs for "
-                "the underlying cause."
+                "panel summary for which cells errored, and "
+                + ("why." if panel_cause_known(panel) else "the run logs for the underlying cause.")
             )
         else:
             body_text = f"{review_header}\n\n✅ No high-signal findings."

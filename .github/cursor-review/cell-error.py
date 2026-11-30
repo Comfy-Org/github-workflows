@@ -179,6 +179,79 @@ _REDACTIONS = (
 )
 
 
+# --- Reading the fields back (post-review.py's panel summary, auto-approve.py's
+# card and standing review) ---
+#
+# A reader renders ONLY what is ours or regex-shaped: the class picks one of the
+# fixed sentences below, and a reset is shown only when it fullmatches a shape
+# `reset_hint` produces. The `error` excerpt is never rendered by a reader: it is
+# cell-written text, and these sentences post under the bot and approver
+# identities.
+
+# What to do about each class a human can act on. `cli_error` is absent on
+# purpose: "the CLI failed" carries no remedy beyond the run logs.
+ADVICE = {
+    "usage_limit": "re-run after reset or once the limit is raised",
+    "billing": "re-run once billing is fixed",
+    "auth": "re-run once the Cursor API key is fixed",
+}
+# How a failed cell is labelled in the panel summary, in place of `(error)`.
+CLASS_LABEL = {
+    "usage_limit": "usage limit",
+    "billing": "billing error",
+    "auth": "auth error",
+    "cli_error": "CLI error",
+}
+_RESET_SHAPE = re.compile(r"[A-Z][a-z]{2} 1 UTC|" + _ISO_RESET.pattern)
+
+
+def cell_class(cell) -> str:
+    """The cell's `error_class` when a reader may show it, else "".
+
+    Only an errored (`status: "error"`) Cursor-hosted cell's: a `mismatch`
+    record is not its own cell's, and a direct-API cell's failure is no Cursor
+    one.
+    """
+    if not isinstance(cell, dict) or cell.get("status") != "error":
+        return ""
+    if cell.get("direct") is True or cell.get("direct_api") is True:
+        return ""
+    kind = cell.get("error_class")
+    return kind if isinstance(kind, str) and kind in CLASSES else ""
+
+
+def cell_reset(cell) -> str:
+    """The cell's `error_reset` when it has the shape `reset_hint` writes, else ""."""
+    if cell_class(cell) not in RESET_CLASSES:
+        return ""
+    reset = cell.get("error_reset")
+    if not isinstance(reset, str) or len(reset) > 40:
+        return ""
+    reset = reset.strip()
+    return reset if _RESET_SHAPE.fullmatch(reset) else ""
+
+
+def actionable_causes(panel) -> list:
+    """[(cause, advice, cell count)] for the failed cells a human can act on.
+
+    One entry per distinct (class, reset), so six cells on one usage limit give
+    one entry; `cause` is `<prefix>[, resets <reset>]`. Ordered usage_limit,
+    billing, auth, then by reset.
+    """
+    counts = {}
+    for cell in panel if isinstance(panel, list) else []:
+        kind = cell_class(cell)
+        if kind in ADVICE:
+            key = (kind, cell_reset(cell))
+            counts[key] = counts.get(key, 0) + 1
+    order = {kind: i for i, kind in enumerate(CLASSES)}
+    out = []
+    for (kind, reset), n in sorted(counts.items(), key=lambda kv: (order[kv[0][0]], kv[0][1])):
+        cause = PREFIX[kind] + (f", resets {reset}" if reset else "")
+        out.append((cause, ADVICE[kind], n))
+    return out
+
+
 def classify(text: str) -> str:
     if _USAGE.search(text):
         return "usage_limit"
