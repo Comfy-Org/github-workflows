@@ -448,6 +448,7 @@ jobs:
     secrets:
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
       SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}   # optional
+      SLACK_ALERT_CHANNEL: ${{ secrets.SLACK_ALERT_CHANNEL }}   # optional
 ```
 
 **2. Configure secrets and (optionally) variables** on the calling repo:
