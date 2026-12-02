@@ -226,7 +226,7 @@ class MergeRaceBeforeValidate(unittest.TestCase):
         github.pr["merged_at"] = None
 
         self.assertEqual(validator(github).run(event()), 1)
-        self.assertEqual([s[1] for s in github.statuses], ["failure"])
+        self.assertEqual([s[1] for s in github.statuses], ["error"])
 
     def test_two_merged_candidates_is_still_ambiguous_and_fails_closed(self):
         github = FakeGitHub()
@@ -243,7 +243,7 @@ class MergeRaceBeforeValidate(unittest.TestCase):
         two_candidates["workflow_run"]["pull_requests"] = [{"number": 17}, {"number": 18}]
 
         self.assertEqual(validator(github).run(two_candidates), 1)
-        self.assertEqual([s[1] for s in github.statuses], ["failure"])
+        self.assertEqual([s[1] for s in github.statuses], ["error"])
 
     def test_merged_candidate_with_failed_lookup_still_fails_closed(self):
         github = FakeGitHub()
@@ -262,7 +262,7 @@ class MergeRaceBeforeValidate(unittest.TestCase):
         two_candidates["workflow_run"]["pull_requests"] = [{"number": 17}, {"number": 18}]
 
         self.assertEqual(validator(github).run(two_candidates), 1)
-        self.assertEqual([s[1] for s in github.statuses], ["failure"])
+        self.assertEqual([s[1] for s in github.statuses], ["error"])
 
 
 class PendingStatusWriteFailure(unittest.TestCase):
