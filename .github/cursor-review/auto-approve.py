@@ -3,7 +3,7 @@
 
 Used by cursor-review.yml when the caller sets `approve_max_severity` (and,
 for ``round-cap``, `max_rounds`), and by cursor-approve.yml (``approve-external``).
-Five subcommands, each run from a job that checks out NO PR code:
+Eight subcommands, each run from a job that checks out NO PR code:
 
 ``decide`` (in `post-review`, after the consolidated review is posted)
     APPROVE when every finding of this round is at or below the threshold and
@@ -88,6 +88,47 @@ Five subcommands, each run from a job that checks out NO PR code:
     exist before the panel has decided, so a decide that ran on any other
     gate would approve on the axes alone.
 
+``auto-rereview`` (in `auto-rereview`, after the dismissal's debounce)
+    Start the round a dismissal left wanting, once per head — see
+    ``cmd_auto_rereview``. Everything is re-read live after the wait, and
+    anything unreadable stands down: the head must still be the dismissed one,
+    the PR open, not a draft, carrying no veto label and under `max_rounds`,
+    the approver's card must still be the stale card for that head with no
+    automatic round recorded against it, and no round may have started since
+    the approval that card reports. The head goes on the card BEFORE the
+    relabel, so a later waiter reads that record and never starts a second
+    round for the same head.
+
+``approve-only`` (in `approve-only`, stage ``check`` before the debounce,
+``start`` after it)
+    `approve_only_on_push`: on a push past a round whose panel passed, hand the
+    new head to the axes alone — see ``cmd_approve_only`` and the block comment
+    above it. ``check`` answers only whether the push is eligible (the
+    `eligible` output, which gates the debounce and ``start``) and announces
+    the re-check on the card; ``start`` re-reads everything live and writes
+    `go`, which sets cursor-review's ``approve_gate`` to ``pass`` with no panel,
+    so the caller's existing cursor-approve jobs judge the pushed commit, and
+    which alone stands ``auto-rereview`` down — not `eligible`, so a ``start``
+    that stands down after the debounce still leaves the full round. It
+    records the head on the card's re-check sentinel first — the record that
+    stops a second re-check of the same head. No consolidated review is posted,
+    so such a push never consumes `max_rounds`. Eligibility is read from the
+    approver identity's own card and the live PR only, never from PR content,
+    and anything unreadable is "not eligible".
+
+``auto-retry`` (in `auto-retry`, last, after every job that reports on the round)
+    Re-run a round the head outran, or (with ``--retry-errored-rounds true``)
+    a same-head round whose reviewers ERRORED: take the review label off the
+    PR and put it back — see ``cmd_auto_retry`` and ``auto_retry_eligible``. Only ``decide`` asks for it (`auto_retry`),
+    and only once its marked standing block is on the PR. The relabel fires
+    ``unlabeled``/``labeled`` events that land in the caller's
+    ``cancel-in-progress`` group, cancelling whatever of this run is still
+    going, which is why the job runs last. The write must come from
+    APPROVER_TOKEN or the bot App token — a GITHUB_TOKEN-applied label fires no
+    run — and the PR is re-read first, so one closed, merged or handed to a
+    human during the wait gets no new round. That guard is best-effort: if the
+    re-read fails, it warns and relabels anyway.
+
 ``withdraw`` (in cursor-approve.yml's start phase)
     Withdraw this identity's own marked approvals while the axes run — see
     ``cmd_withdraw``. ``--approve-gate pending`` (cursor-review's
@@ -170,7 +211,8 @@ On a trusted round:
 After an APPROVE that survived the post-write head/base re-check — and only
 then — the poster's own threads (``--poster-login``) whose badge is at or below
 the threshold, and in which no other account has commented, are resolved and
-then get a reply from the approver identity (``AUTO_RESOLVE_MARKER``), so a
+then get a reply (``AUTO_RESOLVE_MARKER``) — both as the `bot_app_id` App when
+the step passes its token (``RESOLVER_TOKEN``), else as the approver — so a
 ruleset that requires resolved conversations does not hold the approval hostage
 to nits. If any live thread is above the threshold or unbadged, nothing is
 resolved. Each thread is re-read just before it is resolved; at most
@@ -313,6 +355,38 @@ def _load_post_review():
 def _load_incremental_diff():
     """incremental-diff.py, for the same section parser its `check` uses."""
     return _load_sibling("incremental-diff.py", "incremental_diff")
+
+
+_CELL_ERROR = []
+
+
+def _cell_causes(panel) -> list:
+    """cell-error.py's `actionable_causes(panel)`: [(cause, advice, count)].
+
+    The classified usage-limit / billing / auth failures of the panel's cells,
+    re-validated on read. [] when the module cannot load, so every reason and
+    next step reads exactly as before the field existed. Loaded once.
+
+    WORDING ONLY. The class is forgeable by a prompt-injected cell (see
+    cell-error.py), so nothing here may read it to tolerate a cell, excuse a
+    reason or choose a gate outcome.
+    """
+    if not _CELL_ERROR:
+        try:
+            _CELL_ERROR.append(_load_sibling("cell-error.py", "cell_error"))
+        except Exception:  # noqa: BLE001 - a missing cause never changes the decision
+            _CELL_ERROR.append(None)
+    module = _CELL_ERROR[0]
+    if module is None:
+        return []
+    try:
+        return module.actionable_causes(panel)
+    except Exception:  # noqa: BLE001 - see above
+        return []
+
+
+def _cells(n: int) -> str:
+    return f"{n} panel {'reviewer' if n == 1 else 'reviewers'}"
 
 
 def _load_card():
@@ -644,6 +718,10 @@ def panel_gate(panel: list, max_failed: int = 0):
     if not bad and max_failed <= 0:
         return None, []
     incomplete = f"{len(bad)}/{len(panel)} {PANEL_INCOMPLETE_SUFFIX}"
+    causes = _cell_causes(bad)
+    if causes:
+        # Names the cause only: the reason withholds exactly as it did unnamed.
+        incomplete += f" ({'; '.join(f'{n}: {cause}' for cause, _, n in causes)})"
     tolerable = [c for c in bad if isinstance(c, dict) and c.get("status") == TOLERABLE_CELL_STATUS]
     if len(tolerable) != len(bad) or len(bad) > max_failed:
         return incomplete, []
@@ -1102,12 +1180,24 @@ def open_blocking_rows(threads: list, threshold: str, scope: dict) -> list:
     return rows
 
 
-def no_decision_next(reasons: list, label: str = ""):
+def no_decision_next(reasons: list, label: str = "", panel=None):
     """(next marker, next-step text) for a no-decision round.
 
     A structural cause — the findings did not land as threads, or the reviewed
     diff is empty — comes back the same on a re-run, so it names the cause and
     asks for a human.
+
+    Except when `panel` cells failed on a Cursor usage limit, billing error or
+    auth failure (cell-error.py's `error_class`): then a re-run does NOT land
+    the same way once the limit resets or the key is fixed, so the text names
+    that cause and says when to re-run — only when a panel-incomplete reason
+    is among `reasons` (a tolerated cell is no blocker) and the panel is not
+    suspected of a forged artifact. When EVERY cell failed and EVERY one is so
+    classified, the review could not have landed as threads, so `the findings
+    did not land` is that failure's consequence, not a cause of its own, and is
+    not reported as one.
+    Wording only: the marker stays a re-run one (never `none`), the round
+    still withholds, and auto_retry_eligible() is not consulted.
 
     Of the transient ones, only a moved head can be cleared by a relabel alone:
     the gate's `dup` step skips any head that already carries a bot-posted
@@ -1121,13 +1211,38 @@ def no_decision_next(reasons: list, label: str = ""):
     card = _load_card()
     causes = [cause for needle, cause in STRUCTURAL_CAUSES
               if any(isinstance(r, str) and needle in r for r in reasons or [])]
+    cells = [c for c in panel if isinstance(c, dict)] if isinstance(panel, list) else []
+    # Only a round the short panel actually withheld names a cell cause: a cell
+    # panel_gate tolerated is not the blocker, and a re-run-after-reset step
+    # would send the reader after the wrong thing. Nor beside a possibly forged
+    # artifact, whose cells wrote the very class that would be named.
+    classified = []
+    if (any(is_panel_incomplete_reason(r) for r in reasons or [])
+            and PANEL_INCONSISTENT_CAUSE not in causes):
+        classified = _cell_causes(cells)
+    named = " ".join(f"{cause} ({_cells(n)}); {advice}." for cause, advice, n in classified)
+    # The delivery failure is the cell failure's consequence only when EVERY
+    # cell failed AND every one of them carries an actionable class; one
+    # unexplained cell keeps it a cause of its own.
+    if (classified and cells and all(c.get("status") != "ok" for c in cells)
+            and sum(n for *_, n in classified) == len(cells)):
+        causes = [c for c in causes if c != dict(STRUCTURAL_CAUSES)[REASON_NOT_DELIVERED]]
     if causes:
         if causes == [PANEL_INCONSISTENT_CAUSE]:
-            return card.NEXT_HUMAN, (
+            text = (
                 f"A human is needed: {PANEL_INCONSISTENT_CAUSE}. A re-run clears a leg that "
                 "failed after its review, not a forged artifact: the same PR content runs again."
             )
-        return card.NEXT_HUMAN, f"A human is needed: {'; '.join(causes)}. A re-run would land the same way."
+        else:
+            text = f"A human is needed: {'; '.join(causes)}. A re-run would land the same way."
+        # A structural cause of its own still needs a human; the cell cause is
+        # named beside it rather than hidden.
+        return card.NEXT_HUMAN, f"{text} Also: {named}" if named else text
+    if named:
+        if any(isinstance(r, str) and r == REASON_HEAD_MOVED for r in reasons or []):
+            return card.NEXT_RELABEL, f"{named} {card.next_relabel_text(label)}"
+        how = card.next_push_text(label)
+        return card.NEXT_PUSH, f"{named} To re-run: {how[:1].lower()}{how[1:]}"
     if any(isinstance(r, str) and r == REASON_HEAD_MOVED for r in reasons or []):
         # The head moved, so the next round reads a commit with no review on it
         # and a relabel alone starts it. Deliberately NOT auto_retry_eligible():
@@ -1354,7 +1469,7 @@ query($threadId: ID!) {
       isResolved
       participants: comments(first: 100) {
         totalCount
-        nodes { author { __typename login } }
+        nodes { author { __typename login } body }
       }
     }
   }
@@ -1423,8 +1538,15 @@ def only_poster_spoke(thread: dict, poster_login: str) -> bool:
     )
 
 
-def plan_thread_resolution(threads: list, poster_login: str, threshold: str, honour_non_gating: bool = False):
+def plan_thread_resolution(threads: list, poster_login: str, threshold: str, honour_non_gating: bool = False,
+                           all_or_nothing: bool = True):
     """([(thread, severity)] to resolve, {verdict: count}). Pure.
+
+    `all_or_nothing=False` is the `resolve-below` path
+    (`resolve_below_threshold_on_post`): every eligible thread is planned
+    whatever else is open, because a finding at or below the threshold never
+    gates and so has nothing to wait for. Eligibility per thread
+    (classify_thread) is unchanged.
 
     `honour_non_gating` is True only for a round that gated under `delta` — the
     same `delta and marked` condition decide_gate's open-thread check uses. Under
@@ -1458,7 +1580,7 @@ def plan_thread_resolution(threads: list, poster_login: str, threshold: str, hon
         counts[verdict] += 1
         if verdict == RESOLVED:
             plan.append((thread, severity))
-    if blocked:
+    if blocked and all_or_nothing:
         counts[SKIP_ABOVE] += len(plan)
         counts[RESOLVED] = 0
         return [], counts
@@ -1468,6 +1590,16 @@ def plan_thread_resolution(threads: list, poster_login: str, threshold: str, hon
 def resolve_reply(severity: str, threshold: str, commit_sha: str) -> str:
     return (f"Resolved by auto-approve: {severity.capitalize()} finding, at or below the "
             f"`{threshold}` threshold, on commit {(commit_sha or '')[:7]}.\n\n{AUTO_RESOLVE_MARKER}")
+
+
+def on_post_reply(severity: str, threshold: str, commit_sha: str) -> str:
+    """The `resolve-below` reply: resolved when posted, whatever the round's
+    outcome. Carries AUTO_RESOLVE_MARKER, so the ledger never counts it as an
+    answer, exactly as for resolve_reply."""
+    return (f"Not actioning: {severity.capitalize()} finding, at or below this repo's `{threshold}` "
+            f"blocking threshold, so it does not gate this PR (commit {(commit_sha or '')[:7]}). "
+            "Resolved automatically so nothing waits on it — unresolve or reply if it should be "
+            f"addressed.\n\n{AUTO_RESOLVE_MARKER}")
 
 
 def _graphql(query: str, **variables) -> dict:
@@ -1488,17 +1620,55 @@ def still_eligible(thread_id: str, poster_login: str) -> bool:
     node = (_graphql(THREAD_RECHECK_QUERY, threadId=thread_id).get("data") or {}).get("node")
     if not isinstance(node, dict):
         raise RuntimeError("thread re-read returned no node")
-    return not node.get("isResolved") and only_poster_spoke(node, poster_login)
+    return not node.get("isResolved") and only_poster_spoke(node, poster_login) and not already_auto_resolved(node)
+
+
+def already_auto_resolved(node: dict) -> bool:
+    """True when a comment in the thread carries AUTO_RESOLVE_MARKER: an earlier
+    sweep resolved it, so an unresolved thread like this was reopened by a
+    person and is theirs. Needed since the sweep can reply AS the poster (the
+    App, via RESOLVER_TOKEN or resolve-below's precedence): that reply never
+    trips only_poster_spoke the way an approver-authored reply did, and the
+    thread would otherwise be re-resolved and re-replied every round."""
+    nodes = ((node or {}).get("participants") or {}).get("nodes") or []
+    return any(AUTO_RESOLVE_MARKER in ((n or {}).get("body") or "") for n in nodes)
 
 
 def resolve_eligible_threads(repo: str, pr, poster_login: str, threshold: str, commit_sha: str,
-                             honour_non_gating: bool = False) -> dict:
+                             honour_non_gating: bool = False, all_or_nothing: bool = True,
+                             reply=None) -> dict:
     """Reply to and resolve the poster's own at-or-below-threshold threads.
 
-    Call ONLY after an APPROVE has been posted and the head re-checked. Every
+    Call ONLY after an APPROVE has been posted and the head re-checked — or,
+    with `all_or_nothing=False` and `reply=on_post_reply`, from `resolve-below`
+    after any posted round (see cmd_resolve_below). Every
     failure is logged and skipped: nothing here is fatal, and nothing here undoes
     the approval. Returns the counts it logged (plus ``failed``).
+
+    Every call here runs as ``RESOLVER_TOKEN`` when the step provides one (the
+    `bot_app_id` App's token: the identity that posted these threads), else
+    the ambient ``GH_TOKEN``. `decide` acts as the approver, and an approver
+    PAT can approve yet be refused ``resolveReviewThread`` ("Resource not
+    accessible by personal access token"), which failed every resolve.
     """
+    token = os.environ.get("RESOLVER_TOKEN", "")
+    if not token:
+        return _resolve_eligible_threads(repo, pr, poster_login, threshold, commit_sha,
+                                         honour_non_gating, all_or_nothing, reply)
+    saved = os.environ.get("GH_TOKEN")
+    os.environ["GH_TOKEN"] = token
+    try:
+        return _resolve_eligible_threads(repo, pr, poster_login, threshold, commit_sha,
+                                         honour_non_gating, all_or_nothing, reply)
+    finally:
+        if saved is None:
+            os.environ.pop("GH_TOKEN", None)
+        else:
+            os.environ["GH_TOKEN"] = saved
+
+
+def _resolve_eligible_threads(repo: str, pr, poster_login: str, threshold: str, commit_sha: str,
+                              honour_non_gating: bool, all_or_nothing: bool, reply) -> dict:
     counts = {RESOLVED: 0, SKIP_HUMAN: 0, SKIP_UNBADGED: 0, SKIP_ABOVE: 0, SKIP_NON_GATING: 0,
               "failed": 0, "deferred": 0}
     if not poster_login:
@@ -1508,7 +1678,8 @@ def resolve_eligible_threads(repo: str, pr, poster_login: str, threshold: str, c
     try:
         gate = _load_gate_unresolved()
         threads = list(gate.iter_threads(owner, name, int(pr)))
-        plan, planned = plan_thread_resolution(threads, poster_login, threshold, honour_non_gating)
+        plan, planned = plan_thread_resolution(threads, poster_login, threshold, honour_non_gating,
+                                               all_or_nothing)
     except (Exception, SystemExit) as e:  # noqa: BLE001 - never fatal: the APPROVE has landed
         print(f"::warning::Auto-resolve: could not read this PR's review threads, so none were resolved: {e or 'thread query failed'}")
         return counts
@@ -1522,7 +1693,7 @@ def resolve_eligible_threads(repo: str, pr, poster_login: str, threshold: str, c
         if streak >= MAX_CONSECUTIVE_FAILURES:
             counts["deferred"] += len(plan) - index
             print(f"::warning::Auto-resolve: stopped after {streak} consecutive failures; "
-                  f"{len(plan) - index} eligible thread(s) left for the next approving round.")
+                  f"{len(plan) - index} eligible thread(s) left for a later round.")
             break
         thread_id = thread.get("id") or ""
         try:
@@ -1532,8 +1703,8 @@ def resolve_eligible_threads(repo: str, pr, poster_login: str, threshold: str, c
                 counts[SKIP_HUMAN] += 1
                 streak = 0
                 continue
-            # Resolve FIRST, reply second. The reply is from the approver
-            # identity, so a reply left on a thread whose resolve then failed
+            # Resolve FIRST, reply second. The reply is from the resolving
+            # identity (RESOLVER_TOKEN's, else the approver's), so a reply left on a thread whose resolve then failed
             # would make it SKIP_HUMAN forever (or, approver == poster, be
             # duplicated every round). A resolved thread is never re-planned,
             # so a failed reply costs only the explanation.
@@ -1546,7 +1717,7 @@ def resolve_eligible_threads(repo: str, pr, poster_login: str, threshold: str, c
         streak = 0
         counts[RESOLVED] += 1
         try:
-            _graphql(REPLY_MUTATION, threadId=thread_id, body=resolve_reply(severity, threshold, commit_sha))
+            _graphql(REPLY_MUTATION, threadId=thread_id, body=(reply or resolve_reply)(severity, threshold, commit_sha))
         except Exception as e:  # noqa: BLE001 - the thread is already resolved
             print(f"::warning::Auto-resolve: resolved thread {thread_id} but could not reply on it: {e}")
     emit(f"Auto-resolve: resolved {counts[RESOLVED]}, skipped-human {counts[SKIP_HUMAN]}, "
@@ -1836,7 +2007,7 @@ def _review_label(args) -> str:
 
 
 def card_for_none(args, gate: str, reasons: list, threshold: str, threads: list, scope: dict,
-                  blocked_anyway: bool = False) -> int:
+                  blocked_anyway: bool = False, panel=None) -> int:
     """A NONE decision: the card, plus the standing request for changes.
 
     `capped` posts none: the label hands the PR to a human, and no round will
@@ -1859,7 +2030,7 @@ def card_for_none(args, gate: str, reasons: list, threshold: str, threads: list,
     else:
         state, headline, gating = CARD_NO_DECISION, NO_DECISION_HEADLINE, None
         try:
-            nxt, next_text = no_decision_next(reasons, _review_label(args))
+            nxt, next_text = no_decision_next(reasons, _review_label(args), panel)
         except Exception:  # noqa: BLE001 — card.py unloadable: still post the block
             nxt, next_text = CARD_NEXT_PUSH, "Push a commit so the head moves, then re-run the round."
         # BE-19526: the head outran the round, and this PR has a retry left —
@@ -2009,7 +2180,7 @@ def cmd_decide(args) -> int:
         # round used to leave nothing on the PR at all.
         try:
             blocked = gate == GATE_UNTRUSTED and blocking_without_trust(threshold, findings, prior, scope)
-            if card_for_none(args, gate, reasons, threshold, threads, scope, blocked_anyway=blocked):
+            if card_for_none(args, gate, reasons, threshold, threads, scope, blocked_anyway=blocked, panel=panel):
                 rc = 1
         except Exception as e:  # noqa: BLE001 — the withdrawal above already ran; report, don't traceback
             print(f"::error::Could not leave the no-decision block or card: {annotation_cause(e, 'unknown error')}")
@@ -3958,6 +4129,150 @@ def _approve_only_cap(args) -> int:
     return min(int(match.group(1)), _load_card().RECHECK_HEADS_KEPT) if match else 0
 
 
+def _latest_panel_round(reviews: list, poster_login: str):
+    """The latest panel round `poster_login` posted, as its review dict, or None.
+
+    The newest consolidated review `poster_login` — the identity the panel
+    posts as, round-cap's — left that reviewed something (no NON_ROUND_BANNERS).
+    Any other bot is ignored, since the marker is a public constant: its review
+    must not move the anchor past changes the panel never saw. An axes-only
+    re-check posts no consolidated review, so this stays on the panel's round
+    across re-checks — unlike the card's "Reviewed commit". No poster, an
+    edited review newer than it, or none at all, reads as None (fail closed).
+    `github-actions[bot]` is accepted when it IS the poster: with no bot App the
+    panel posts as it.
+
+    `panel_round_head` and `panel_round_base_ref` both read from this ONE
+    review, so the commit a push is scoped against and the base that commit was
+    reviewed against can never come from two different rounds."""
+    poster = (poster_login or "").strip().lower()
+    if not poster:
+        return None
+    marker = _load_post_review().CONSOLIDATED_MARKER
+    latest, edited = None, []
+    for r in reviews:
+        if not isinstance(r, dict) or _review_id(r) is None:
+            continue
+        if ((r.get("user") or {}).get("login") or "").lower() != poster:
+            continue
+        # As round_merge_base: an edited body may have lost its marker, so it
+        # counts before the body filter — it rules out every older round.
+        if r.get("edited"):
+            edited.append(_review_id(r))
+            continue
+        body = _lf(r.get("body"))
+        if not body.startswith(marker) or any(b in body for b in NON_ROUND_BANNERS):
+            continue
+        if latest is None or _review_id(r) > _review_id(latest):
+            latest = r
+    if latest is None or any(rid > _review_id(latest) for rid in edited):
+        return None
+    return latest
+
+
+def panel_round_hidden_by_edit(reviews: list, poster_login: str) -> bool:
+    """True when an edited review by `poster_login` is what makes
+    `_latest_panel_round` read None: it is newer than the latest readable round,
+    or there is no readable round at all. Then a round existed that can no
+    longer be read — unlike a PR the panel never posted a round on."""
+    poster = (poster_login or "").strip().lower()
+    if not poster or _latest_panel_round(reviews, poster) is not None:
+        return False
+    return any(isinstance(r, dict) and _review_id(r) is not None and r.get("edited")
+               and ((r.get("user") or {}).get("login") or "").lower() == poster
+               for r in reviews)
+
+
+def panel_round_head(reviews: list, poster_login: str) -> str:
+    """The commit the latest panel round reviewed, from its round sentinel; ""
+    when none can be read (see `_latest_panel_round`)."""
+    return round_head(_latest_panel_round(reviews, poster_login) or {})
+
+
+def panel_round_base_ref(reviews: list, poster_login: str) -> str:
+    """The base branch the latest panel round reviewed against, from its round
+    sentinel; "" when no round, no sentinel, or no recorded base ref can be read
+    (see `_latest_panel_round` and `round_base_ref`). "" fails closed: the
+    approve-only base check refuses the axes-only lane on an unreadable base."""
+    return round_base_ref(_latest_panel_round(reviews, poster_login) or {})
+
+
+def panel_round_merge_base(reviews: list, poster_login: str) -> str:
+    """The merge base the latest panel round diffed against, from its round
+    sentinel; "" when none can be read (see `_latest_panel_round`). The base
+    check's second half: a base branch rewritten under the same name moves the
+    PR's merge base off it, which the name alone cannot see."""
+    return round_merge_base_sha(_latest_panel_round(reviews, poster_login) or {})
+
+
+def _printable_base(ref: str) -> str:
+    """A base ref safe to echo into the log and job summary, backticked, or a
+    placeholder when it is not. A ref is the PR author's text; echoing it raw
+    would let one carrying a newline or `::` smuggle a workflow command, the same
+    reason `approve_only_paths_scope` screens an out-of-scope path name."""
+    return f"`{ref}`" if REGENERATED_PATH_RE.fullmatch(ref or "") else "a base with an unprintable name"
+
+
+def approve_only_paths_scope(repo: str, reviewed: str, head: str, globs: list):
+    """`approve_only_paths`: whether the axes alone may re-check this push.
+
+    Returns ``(reason, summary)``. ``reason`` is None when every file changed
+    between `reviewed` — the last panel round's commit (panel_round_head), not
+    the card's "Reviewed commit", which each axes-only re-check moves forward —
+    and `head` matches a glob AND `head` is
+    strictly ahead of `reviewed` (so the panel has seen the base of the delta);
+    otherwise it is a fragment for `skip()` naming the first file outside the
+    globs, a divergence, or a read failure. ``summary`` is a one-line record for
+    the job summary either way — the changed-file count on a pass.
+
+    Fails CLOSED: no readable panel-round commit, a compare the API could not
+    return (or would not vouch for every file: a missing or non-list `files`),
+    a force-pushed or diverged head, a rename without its old path, or any file
+    outside the globs all keep `reason` set, so the caller falls through to a
+    full round. The glob syntax is `glob_matches`', as for
+    `carry_forward_regenerated_globs`. A path outside the globs is named only
+    when REGENERATED_PATH_RE passes it: the name is the PR author's, and it
+    lands in the log and the job summary.
+    """
+    short = (reviewed or "?")[:7]
+    changed_label = "`approve_only_paths`"
+    if not SHA_HEX_RE.fullmatch((reviewed or "").lower()):
+        return ("no panel round records the commit it reviewed, so there is nothing to scope the push against",
+                "")
+    data = compare(repo, reviewed, head)
+    if data is None:
+        return (f"the compare of `{short}` to `{head[:7]}` could not be read, so the push needs a full round", "")
+    if not is_ancestor_compare(data):
+        return (f"the head is not a clean descendant of the reviewed commit `{short}` "
+                "(a force-push or divergence), so the push needs a full round", "")
+    files = data.get("files")
+    if not isinstance(files, list):
+        return (f"the compare of `{short}` to `{head[:7]}` listed no changed files, so the push needs a "
+                "full round", "")
+    if len(files) >= COMPARE_FILE_CAP:
+        return (f"the push changed too many files to scope against {changed_label} "
+                f"(>= {COMPARE_FILE_CAP}), so the push needs a full round", "")
+    changed = len(files)
+    for f in files:
+        name = f.get("filename") if isinstance(f, dict) else None
+        if not isinstance(name, str) or not name:
+            return (f"a changed file could not be read from the compare of `{short}`, so the push "
+                    "needs a full round", "")
+        # A rename moves two paths; both must be in scope or it is a code move.
+        previous = f.get("previous_filename")
+        if f.get("status") == "renamed" and (not isinstance(previous, str) or not previous):
+            return (f"a renamed file's old path could not be read from the compare of `{short}`, so the "
+                    "push needs a full round", "")
+        previous = previous if isinstance(previous, str) else ""
+        for path in (name, previous) if previous else (name,):
+            if not any(glob_matches(g, path) for g in globs):
+                shown = f"`{path}`" if REGENERATED_PATH_RE.fullmatch(path) else "a file with an unprintable name"
+                return (f"{shown} is outside {changed_label} ({changed} changed file(s) since "
+                        f"`{short}`), so the push needs a full round",
+                        f"{changed} changed file(s) since `{short}`; {shown} is outside {changed_label}")
+    return (None, f"{changed} changed file(s) since `{short}`, all within {changed_label}")
+
+
 def cmd_approve_only(args) -> int:
     """cursor-review's `approve-only` job, stage `check` or `start` (above)."""
     set_output("eligible" if args.stage == "check" else "go", "false")
@@ -3997,6 +4312,58 @@ def cmd_approve_only(args) -> int:
     why = approve_only_blocker(args, pr, reviews, timeline, body, head, threads, editors)
     if why:
         return skip(why)
+    # `approve_only_paths`: with a non-empty scope, re-check a push only when
+    # every file it changed since the last panel round's commit is in scope. A
+    # mismatch, a diverged head, or an unreadable compare is a blocker like any
+    # other — never fail open.
+    globs = (getattr(args, "approve_only_paths", "") or "").split()
+    if globs:
+        poster = getattr(args, "poster_login", "") or ""
+        reviewed = panel_round_head(reviews, poster)
+        if not reviewed:
+            return skip("no panel round records the commit it reviewed, so there is nothing to scope the push "
+                        "against")
+        # The scope compares the push head-to-head against the panel's commit and
+        # never looks at the PR's base. Two base moves change the PR's own diff
+        # under a compare that still reads docs-only, so the axes alone would
+        # approve a diff no panel round read: a retarget (base A → base B), and
+        # the SAME base branch rewritten under its name (a stacked PR's lower
+        # branch rebased or force-pushed, a base reset or recreated), which moves
+        # the merge base off the one the round diffed against. Require both the
+        # live base ref to be the one the panel reviewed AND the round's merge base
+        # to still be an ancestor of (or equal to) the live base tip; a missing or
+        # unreadable record refuses too (a round from before the base was recorded
+        # cannot prove the base did not move since). A same-ref fast-forward (main
+        # moving on) keeps both and is deliberately NOT a mismatch.
+        _, live_base = pr_head_base(pr)
+        live_base_sha = _str_field(pr, "base", "sha").lower()
+        if not live_base or not SHA_HEX_RE.fullmatch(live_base_sha):
+            return skip("the PR's live base could not be read, so a base move since the panel round cannot be "
+                        "ruled out; the push needs a full round")
+        reviewed_base = panel_round_base_ref(reviews, poster)
+        if not reviewed_base:
+            return skip("the panel round recorded no base branch, so a retarget since it reviewed cannot be "
+                        "ruled out; the push needs a full round")
+        if reviewed_base != live_base:
+            return skip(f"the PR's base is now {_printable_base(live_base)} but the panel reviewed against "
+                        f"{_printable_base(reviewed_base)} (a retarget), so the push needs a full round")
+        merge_base = panel_round_merge_base(reviews, poster)
+        if not merge_base:
+            return skip("the panel round recorded no merge base, so a rewrite of the base branch since it "
+                        "reviewed cannot be ruled out; the push needs a full round")
+        if merge_base != live_base_sha:
+            data = compare(args.repo, merge_base, live_base_sha)
+            if data is None:
+                return skip(f"the compare of the panel round's merge base `{merge_base[:7]}` to the live base "
+                            f"`{live_base_sha[:7]}` could not be read, so the push needs a full round")
+            if not is_ancestor_compare(data):
+                return skip(f"the panel round's merge base `{merge_base[:7]}` is no longer an ancestor of the "
+                            f"live base `{live_base_sha[:7]}` (the base branch was rewritten), so the push "
+                            "needs a full round")
+        reason, summary = approve_only_paths_scope(args.repo, reviewed, head, globs)
+        if reason:
+            return skip(reason)
+        emit(f"📁 **Approver-only path scope** — {summary}.")
     if args.stage == "check":
         set_output("eligible", "true")
         try:
@@ -4142,6 +4509,36 @@ def round_head(panel: dict) -> str:
     except (ValueError, AttributeError, RecursionError):
         return ""
     return head if isinstance(head, str) and SHA_HEX_RE.fullmatch(head) else ""
+
+
+def round_merge_base_sha(panel: dict) -> str:
+    """The merge base a consolidated review's round sentinel recorded; "" when
+    the body carries none, or it is not a full lowercase hex SHA."""
+    match = ROUND_SENTINEL_RE.search(_lf(panel.get("body")))
+    try:
+        merge_base = json.loads(match.group(1)).get("merge_base") if match else ""
+    except (ValueError, AttributeError, RecursionError):
+        return ""
+    return merge_base if isinstance(merge_base, str) and SHA_HEX_RE.fullmatch(merge_base) else ""
+
+
+def round_base_ref(panel: dict) -> str:
+    """The base branch a consolidated review's round sentinel recorded, decoded
+    from the hex post-review.py wrote; "" when the body carries no sentinel, the
+    sentinel records no `base_ref` (a round from before this field existed), or
+    the record is garbled. Fails closed: a reader treats "" as "base unknown"
+    and refuses the axes-only lane on it."""
+    match = ROUND_SENTINEL_RE.search(_lf(panel.get("body")))
+    try:
+        encoded = json.loads(match.group(1)).get("base_ref") if match else ""
+    except (ValueError, AttributeError, RecursionError):
+        return ""
+    if not isinstance(encoded, str) or not encoded:
+        return ""
+    try:
+        return bytes.fromhex(encoded).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return ""
 
 
 def _review_id(r: dict):
@@ -4558,6 +4955,61 @@ def external_block(args, outcome: str, decision, why: str, live_head: str = "") 
     return rc
 
 
+def external_base_rewrite(args, pr, merge_base: str) -> str:
+    """Why the live base no longer holds the panel round's merge base, or "".
+
+    cmd_approve_only's start gate checks the round's merge base against the
+    live base tip, but the axes then run for minutes, and a base branch
+    rewritten under the SAME name in that window (a stacked PR's lower branch
+    force-pushed) passes the ref-name checks around the POST. So the approval
+    repeats the ancestry half right before it posts, and again after it when
+    the base tip moved meanwhile. No recorded merge base ("") checks nothing,
+    as before: a round from before the sentinel recorded one is the start
+    gate's to refuse. An unreadable live base or compare refuses (never fail
+    open); a fast-forward of the same base keeps the merge base an ancestor."""
+    if not merge_base:
+        return ""
+    live_base_sha = _str_field(pr, "base", "sha").lower() if isinstance(pr, dict) else ""
+    if not SHA_HEX_RE.fullmatch(live_base_sha):
+        return "the PR's live base commit could not be read to rule out a rewrite of the base branch"
+    if live_base_sha == merge_base:
+        return ""
+    data = compare(args.repo, merge_base, live_base_sha)
+    if data is None:
+        return (f"the compare of the panel round's merge base {merge_base[:7]} to the live base "
+                f"{live_base_sha[:7]} could not be read")
+    if not is_ancestor_compare(data):
+        return (f"the panel round's merge base {merge_base[:7]} is no longer an ancestor of the live base "
+                f"{live_base_sha[:7]} (the base branch was rewritten)")
+    return ""
+
+
+def external_panel_merge_base(args) -> tuple:
+    """(the latest panel round's recorded merge base or "", why it is unknown or "").
+
+    The round is `_latest_panel_round`'s — the same one the approve-only start
+    gate read — so `github-actions[bot]` counts when it IS the poster (no bot
+    App). Unlike approval_merge_base, which RECORDS what it reads, this record
+    can only refuse an approval, never grant one, so an identity any workflow
+    can post as is still worth reading here. No poster means no round to read;
+    an unreadable review list is a reason to refuse, not an absent record. So
+    is a round an EDIT hid (panel_round_hidden_by_edit): the approve-only start
+    gate may have validated that very round's merge base, and a body edited
+    during the axes (repo write access suffices) must not turn the check off."""
+    poster = (getattr(args, "poster_login", "") or "").strip()
+    if not poster:
+        return "", ""
+    try:
+        reviews = list_reviews(args.repo, args.pr_number)
+    except (RuntimeError, ValueError) as e:
+        return "", (f"the panel round's merge base could not be read to rule out a rewrite of the base branch "
+                    f"({annotation_cause(e, 'unknown error')})")
+    if panel_round_hidden_by_edit(reviews, poster):
+        return "", ("the latest panel round was edited, so its merge base can no longer be read to rule out a "
+                    "rewrite of the base branch")
+    return panel_round_merge_base(reviews, poster), ""
+
+
 def cmd_approve_external(args) -> int:
     set_output("outcome", "error")
     axes = [a.strip().lower() for a in (args.axes or "").split(",") if a.strip()]
@@ -4609,10 +5061,23 @@ def cmd_approve_external(args) -> int:
         outcome, why = "not_approved", "the axes did not approve"
     else:
         outcome, why = "approved", ""
+    panel_merge_base, rewritten = "", False
+    if outcome == "approved":
+        # Same ref name, rewritten branch: the axes' verdicts hold for a diff
+        # the panel never read (external_base_rewrite), so it is a retarget too.
+        panel_merge_base, why = external_panel_merge_base(args)
+        why = why or external_base_rewrite(args, pr, panel_merge_base)
+        if why:
+            outcome, rewritten = "retargeted", True
     if outcome != "approved":
         set_output("outcome", outcome)
         emit(f"ℹ️ **cursor-approve: no approval** — {why}.")
-        if outcome in SUPERSEDED_OUTCOMES and live_head:
+        if rewritten:
+            # Every approval of this head was signed against the old base
+            # branch, and no run reading this panel round can pass this check
+            # now, so none of them is current.
+            rc = withdraw_own_approvals(args, STALE_MESSAGE)
+        elif outcome in SUPERSEDED_OUTCOMES and live_head:
             # A newer head or base is a newer run's to judge: withdraw only what
             # is stale against the LIVE head and base, so a decide that finishes
             # late cannot dismiss an approval that run already posted.
@@ -4660,9 +5125,14 @@ def cmd_approve_external(args) -> int:
         labels_unreadable = not live_labels_readable(pr_now)
         vetoed_now = has_label(pr_now, SKIP_REVIEW_LABEL)
     except (RuntimeError, ValueError):
-        head_now = base_now = None
+        head_now = base_now = pr_now = None
         labelled_now = vetoed_now = labels_unreadable = False
     moved = head_now != args.commit_sha or base_now != args.base_ref
+    if not moved and panel_merge_base and (_str_field(pr_now, "base", "sha").lower()
+                                           != _str_field(pr, "base", "sha").lower()):
+        # The base tip moved during the POST: re-check it still holds the panel
+        # round's merge base, so a same-name rewrite withdraws the approval.
+        moved = rewritten = bool(external_base_rewrite(args, pr_now, panel_merge_base))
     if moved or labelled_now or vetoed_now or labels_unreadable:
         # Veto, then hand-off, first, as before the POST.
         if vetoed_now:
@@ -4683,10 +5153,13 @@ def cmd_approve_external(args) -> int:
         except RuntimeError as e:
             print(f"::error::The PR changed while the approval was posted, and withdrawing it failed: {e}. {DISMISS_PERMISSION_HINT}")
             return 1
-        if outcome in ("vetoed", "error"):
+        if outcome in ("vetoed", "error") or rewritten:
             # Not only the review just posted: any other standing approval by
             # this identity (an earlier run's, or one posted concurrently) would
             # still count toward branch protection on a PR that cannot be cleared.
+            # A rewritten base likewise voids every approval of this head, as
+            # before the POST — and one left standing would also let
+            # external_block's own_approval_on skip the block below.
             if withdraw_own_approvals(args, message):
                 return 1
         # The withdrawn approval leaves the PR unblocked unless this does.
@@ -4762,6 +5235,48 @@ def cmd_withdraw(args) -> int:
         if withdraw_handed_off_change_requests(args, HUMAN_REVIEW_MESSAGE, HUMAN_REVIEW_LABEL):
             rc = 1
     return rc
+
+
+def cmd_resolve_below(args) -> int:
+    """`resolve_below_threshold_on_post`: right after a round's review is
+    posted, resolve the poster's own at-or-below-threshold threads and reply that
+    they will not be actioned — whatever the round decided (approve, request
+    changes, no decision, deferred to cursor-approve's axes), and whatever else
+    is open. Such a finding never gates, so leaving it open only makes the
+    author (or an agent) spend a pass on it, and a reply in it then stops the
+    approve-time sweep from ever resolving it.
+
+    Per-thread eligibility is classify_thread's, unchanged: the poster's own
+    thread, badged at or below the threshold, unresolved, nobody else spoke,
+    not marked non-gating. Nothing is resolved while the PR carries
+    `needs-human-review` or `skip-cursor-review`, or when its labels cannot be
+    read. Never fatal: always returns 0.
+    """
+    try:
+        threshold = validate_threshold((args.threshold or "").strip())
+    except ValueError as e:
+        print(f"::warning::Resolve-below: skipped — {e}")
+        return 0
+    try:
+        pr_now = read_pr(args.repo, args.pr_number)
+    except (RuntimeError, ValueError) as e:
+        print(f"::warning::Resolve-below: skipped — could not read the PR: {e}")
+        return 0
+    if not live_labels_readable(pr_now):
+        print("::warning::Resolve-below: skipped — the PR's labels could not be read.")
+        return 0
+    for label in (HUMAN_REVIEW_LABEL, SKIP_REVIEW_LABEL):
+        if has_label(pr_now, label):
+            emit(f"Resolve-below: skipped — the PR carries `{label}`, so its threads are left for a person.")
+            return 0
+    try:
+        scope = validate_scope(getattr(args, "approve_scope", "") or "")
+    except ValueError as e:
+        print(f"::warning::Resolve-below: {e}; resolving as `{SCOPE_FULL}`")
+        scope = SCOPE_FULL
+    resolve_eligible_threads(args.repo, args.pr_number, args.poster_login or "", threshold, args.commit_sha,
+                             scope == SCOPE_DELTA, all_or_nothing=False, reply=on_post_reply)
+    return 0
 
 
 def main() -> int:
@@ -4895,6 +5410,11 @@ def main() -> int:
     o.add_argument("--max-rounds", default="0")
     # Announced on the card at `check`, not waited for here — the job waits.
     o.add_argument("--delay-minutes", default="0")
+    # `approve_only_paths`: when non-empty, the axes re-check a push only when
+    # every file it changed since the reviewed commit matches a glob.
+    o.add_argument("--approve-only-paths", default="")
+    # The panel's posting identity: only its rounds anchor that scope.
+    o.add_argument("--poster-login", default="")
     r = sub.add_parser("auto-retry")
     r.add_argument("--repo", required=True)
     r.add_argument("--pr-number", required=True)
@@ -4905,7 +5425,16 @@ def main() -> int:
     w.add_argument("--approver-login", required=True)
     # cursor-review's approve_gate: `capped` also withdraws the standing block.
     w.add_argument("--approve-gate", default="")
+    b = sub.add_parser("resolve-below")
+    b.add_argument("--threshold", required=True)
+    b.add_argument("--repo", required=True)
+    b.add_argument("--pr-number", required=True)
+    b.add_argument("--commit-sha", required=True)
+    b.add_argument("--poster-login", required=True)
+    b.add_argument("--approve-scope", default=SCOPE_FULL)
     args = parser.parse_args()
+    if args.cmd == "resolve-below":
+        return cmd_resolve_below(args)
     if args.cmd == "approve-external":
         return cmd_approve_external(args)
     if args.cmd == "withdraw":

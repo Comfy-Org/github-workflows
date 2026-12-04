@@ -12,7 +12,8 @@ Findings file shape:
             ...
         ],
         "panel": [
-            {"model": str, "review_type": str, "status": "ok"|"error"},
+            {"model": str, "review_type": str, "status": "ok"|"error",
+             "error_class"?: str, "error_reset"?: str, "error"?: str},
             ...
         ]
     }
@@ -2131,16 +2132,22 @@ def strip_severity_badge(severity: str, body: str) -> str:
     return body[len(badge):] if body.startswith(badge) else body
 
 
-def render_round_sentinel(head: str, base: str, merge_base: str) -> str:
+def render_round_sentinel(head: str, base: str, merge_base: str, base_ref: str = "") -> str:
     """The round sentinel: what THIS round reviewed, and what it diffed against.
 
     Read back by build-ledger.py from the last consolidated review, and used by the
     next round's incremental block to pin the OLD patch to the merge base this round
     used rather than recomputing one from a base that may since have moved.
 
-    Every field is a 40-hex commit SHA or the empty string — see `_ROUND_SHA_RE`. The
-    JSON is sorted-key and separator-tight so the line is byte-stable across rounds,
-    which is what lets a reader pin the opener as one exact literal.
+    Every SHA field is a 40-hex commit SHA or the empty string — see `_ROUND_SHA_RE`.
+    `base_ref` is the name of the base BRANCH this round reviewed against (not a SHA):
+    hex-encoded so no ref name can carry `-->`, `"`, a newline or a `::` workflow
+    command into the comment or whatever echoes it, exactly as auto-approve.py's own
+    base marker encodes it. auto-approve.py's `approve-only` reads it back to drop the
+    axes-only lane when the PR has been retargeted since the panel reviewed it (the
+    head-to-head compare the lane scopes against never sees the base). Empty when
+    unknown. The JSON is sorted-key and separator-tight so the line is byte-stable
+    across rounds, which is what lets a reader pin the opener as one exact literal.
     """
 
     def field(value) -> str:
@@ -2148,7 +2155,15 @@ def render_round_sentinel(head: str, base: str, merge_base: str) -> str:
         return text if _ROUND_SHA_RE.match(text) else ""
 
     payload = json.dumps(
-        {"base": field(base), "head": field(head), "merge_base": field(merge_base)},
+        {
+            "base": field(base),
+            # Encoded exactly, never stripped: `str.strip()` also eats Unicode
+            # whitespace a branch name may carry, and the reader compares the
+            # decoded value byte-for-byte against the live `base.ref`.
+            "base_ref": (base_ref or "").encode("utf-8").hex(),
+            "head": field(head),
+            "merge_base": field(merge_base),
+        },
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -2521,6 +2536,20 @@ def render_findings_markdown(review_body: str, comments: list[dict]) -> str:
     return md
 
 
+def _load_cell_error():
+    """cell-error.py, which writes a Cursor cell's `error_class`, for reading it
+    back — or None, and the summary then reads as it did before the field."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cell-error.py")
+        spec = importlib.util.spec_from_file_location("cell_error", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception as e:  # noqa: BLE001 - a missing label never costs the review
+        print(f"Could not load cell-error.py; failed cells are labelled by status only: {e}", file=sys.stderr)
+        return None
+
+
 def build_panel_summary(panel: list[dict]) -> str:
     if not panel:
         return ""
@@ -2528,16 +2557,39 @@ def build_panel_summary(panel: list[dict]) -> str:
     failed = [c for c in panel if c.get("status") != "ok"]
     parts = [f"_Panel: {ok}/{len(panel)} reviewers contributed findings._"]
     if failed:
+        cell_error = _load_cell_error()
+
+        # A Cursor cell that failed on a recognised CLI error is labelled by its
+        # class (cell-error.py's `error_class`, re-validated on read); any other
+        # by its status.
+        def state(c):
+            kind = cell_error.cell_class(c) if cell_error else ""
+            return cell_error.CLASS_LABEL[kind] if kind else c.get("status", "?")
+
         # A direct-API cell (counted only when it replaces the Cursor OpenAI
         # lane) is named with its backend, so a reader can tell it from a
         # Cursor cell of the same model id.
         names = ", ".join(
             f"{c.get('model','?')}:{c.get('review_type','?')} "
-            f"({'direct, ' if c.get('direct') is True else ''}{c.get('status','?')})"
+            f"({'direct, ' if c.get('direct') is True else ''}{state(c)})"
             for c in failed
         )
         parts.append(f"_Reviewers that did not contribute: {names}_")
+        # One line per distinct cause, so six cells on one usage limit print one.
+        # Built from fixed sentences and a shape-checked reset only: the cell's
+        # own `error` text never reaches the review.
+        for cause, advice, n in cell_error.actionable_causes(failed) if cell_error else []:
+            parts.append(f"_⚠️ {n} {'reviewer' if n == 1 else 'reviewers'}: {cause}; {advice}._")
     return "\n\n".join(parts)
+
+
+def panel_cause_known(panel: list[dict]) -> bool:
+    """True when EVERY failed cell carries a cause the panel summary names: one
+    unexplained cell still needs the run logs."""
+    cell_error = _load_cell_error()
+    failed = [c for c in panel or [] if not isinstance(c, dict) or c.get("status") != "ok"]
+    causes = cell_error.actionable_causes(failed) if cell_error and failed else []
+    return bool(causes) and sum(n for *_, n in causes) == len(failed)
 
 
 def normalize_comments(
@@ -3057,6 +3109,16 @@ def main():
         ),
     )
     parser.add_argument(
+        "--base-ref",
+        default="",
+        help=(
+            "The PR's base-branch NAME for this round, recorded (hex-encoded) in the "
+            "round sentinel. auto-approve.py's approve-only reads it to drop the "
+            "axes-only lane when the PR has been retargeted since this round. Empty "
+            "(unknown) is recorded as empty, which the reader fails closed on."
+        ),
+    )
+    parser.add_argument(
         "--merge-base-sha",
         default="",
         help=(
@@ -3132,7 +3194,7 @@ def main():
     # shape outright besides, so a sentinel there could only ever be misleading; the
     # all-failed body carries no such shape, which is why withholding it is the control.
     review_header = "{}\n{}".format(
-        header, render_round_sentinel(args.commit_sha, args.base_sha, args.merge_base_sha)
+        header, render_round_sentinel(args.commit_sha, args.base_sha, args.merge_base_sha, args.base_ref)
     )
     banners = ""
     if args.notice:
@@ -3193,8 +3255,8 @@ def main():
             body_text = (
                 f"{header}\n\n⚠️ **Panel did not produce any findings.**\n\n"
                 "Every reviewer in the matrix failed to contribute — see the "
-                "panel summary for which cells errored, and the run logs for "
-                "the underlying cause."
+                "panel summary for which cells errored, and "
+                + ("why." if panel_cause_known(panel) else "the run logs for the underlying cause.")
             )
         else:
             body_text = f"{review_header}\n\n✅ No high-signal findings."

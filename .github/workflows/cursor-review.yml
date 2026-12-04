@@ -131,6 +131,10 @@ name: Cursor Review (reusable)
 #       secrets:
 #         CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
 #         SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+#         # Optional — a Slack channel id for ONE operator alert per Cursor
+#         # usage-limit / billing event (deduped per repo via the Actions cache;
+#         # see the `limit-alert` job). Uses SLACK_BOT_TOKEN; never a DM.
+#         SLACK_ALERT_CHANNEL: ${{ secrets.CURSOR_REVIEW_ALERT_CHANNEL }}
 #         # Optional — the private key paired with bot_app_id.
 #         BOT_APP_PRIVATE_KEY: ${{ secrets.REVIEW_BOT_PRIVATE_KEY }}
 
@@ -457,6 +461,46 @@ on:
         type: number
         required: false
         default: 10
+      approve_only_paths:
+        description: >-
+          Opt-in, with `approve_only_on_push`: newline- or space-separated
+          globs that bound an axes-only re-check to pushes that change nothing
+          but these paths. Empty (the default) keeps today's behaviour — every
+          eligible push re-checks on the axes alone. When non-empty, the
+          `approve-only` job compares the commit the last panel round reviewed
+          (its round sentinel — not the card's "Reviewed commit", which each
+          axes-only re-check moves forward) to the new head and re-checks ONLY
+          when the head is strictly ahead of it (no force-push, no divergence)
+          AND every file changed since it — a rename's old and new path both —
+          matches a glob AND the PR's base branch is still the one that round
+          reviewed against (the round records the base ref too). A head-to-head
+          compare never sees the base, so a retarget since the round — base A to
+          base B — could otherwise let a docs-only compare approve a diff against
+          B that no panel read; a retarget, or a round from before the base was
+          recorded, takes the full-round path. So does a base rewritten under
+          the same name (the round's recorded merge base no longer an ancestor
+          of the live base tip, e.g. a stacked PR's lower branch rebased). The
+          base branch merely fast-forwarding on the SAME ref does not drop the
+          lane. Any
+          non-matching file, a diverged or force-pushed
+          head, a push that changed too many files to scope, or an unreadable
+          compare or file list means no axes-only re-check, never an unscoped
+          axes pass: the push takes the full-round path, which
+          `auto_rereview_after_dismissal` starts by itself only for a card
+          whose approval went stale — on a round the axes did not approve,
+          relabel for the full round. Each glob matches the whole
+          repo-relative path: `*` and `?` stop at a `/`, `**/` spans
+          directories, `**` spans anything, the rest is literal (the
+          `carry_forward_regenerated_globs` syntax). The job summary records
+          the changed-file count and the first path out of scope. Keep the
+          globs to inert content: a broad `**/*.md` also matches agent
+          instruction files (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`), and
+          `docs/**` matches build inputs such as `docs/conf.py`. Suggested
+          value for a docs-drift lane: `docs/**/*.md`. No effect without
+          `approve_only_on_push`.
+        type: string
+        required: false
+        default: ''
       run_without_label:
         description: >-
           Run on plain pull_request events (opened / reopened / ready_for_review
@@ -712,6 +756,26 @@ on:
         type: boolean
         required: false
         default: false
+      resolve_below_threshold_on_post:
+        description: >-
+          Opt-in: right after every round's review is posted, resolve the
+          posting identity's own threads at or below `approve_max_severity` and
+          reply that they will not be actioned — whatever the round decided
+          (approve, request changes, no decision, or deferred to
+          cursor-approve's axes) and whatever else is open. Default false: such
+          threads are resolved only by an approving round, and only when
+          nothing above the threshold is open. The findings are still posted;
+          the per-thread rules are the approve-time sweep's (badged, unresolved,
+          nobody else commented, not marked non-gating), and nothing is resolved
+          while the PR carries `needs-human-review` or `skip-cursor-review`.
+          No effect without `approve_max_severity`, or for an author
+          `approve_authors` does not list. Resolving needs write access (the
+          `bot_app_id` App, else APPROVER_TOKEN, else GITHUB_TOKEN; the App is
+          preferred because it posted the threads, and an approver PAT may be
+          refused).
+        type: boolean
+        required: false
+        default: false
       approve_max_failed_reviewers:
         description: >-
           How many panel reviewers may ERROR (status `error`: the cell ran but
@@ -930,7 +994,22 @@ on:
           against a pooled seat.
         required: false
       SLACK_BOT_TOKEN:
-        description: Slack bot token for the start/complete DM notifications. Optional — DMs are skipped if absent.
+        description: >-
+          Slack bot token for the start/complete DM notifications, and for the
+          SLACK_ALERT_CHANNEL operator alert. Optional — DMs and the alert are
+          skipped if absent.
+        required: false
+      SLACK_ALERT_CHANNEL:
+        description: >-
+          Optional Slack channel id (e.g. C0123456789) for ONE operator alert per
+          Cursor usage-limit / billing event, posted with SLACK_BOT_TOKEN (the bot
+          must be in the channel, scopes chat:write plus channels:read or groups:read
+          for the conversations.info check that it is not a multi-person DM). Deduped through the caller
+          repo's Actions cache: per repo per event for a pull_request_target
+          caller, per PR per event for a pull_request caller, and two concurrent
+          first runs can both alert. Unset → the cause goes to the `Limit alert`
+          job summary only. Never DMs anyone (a D/U/W id is refused). Not used
+          with `byok`, whose cap is the PR author's own key.
         required: false
       BOT_APP_PRIVATE_KEY:
         description: PEM private key matching the bot_app_id input. Required only when bot_app_id is set.
@@ -1088,10 +1167,10 @@ env:
   # Cursor release never breaks this; the pin moves only via a reviewed PR.
   # Consumed by .github/cursor-review/install-cursor-cli.sh, the ONE installer
   # all three CLI-using jobs run (preflight, review matrix, consolidate).
-  CURSOR_CLI_VERSION: 2026.10.01-e373342
+  CURSOR_CLI_VERSION: 2026.11.22-e9042b2
   # sha256 of the linux/x64 agent-cli-package.tar.gz (all jobs run ubuntu-latest).
   # Cross-checked against nixpkgs pkgs/by-name/cu/cursor-cli at pin time.
-  CURSOR_CLI_SHA256: a79726c6e644520e993970be4c45775a6889802b67abe461a677a53219ae28e8
+  CURSOR_CLI_SHA256: 7663b1c5d1b56e095ef8e23bef38d66df6cfd665c4873470214e0e411f0f97b3
 
 jobs:
   gate:
@@ -3603,6 +3682,7 @@ jobs:
         # pinned via workflows_ref) — never from the PR checkout, so a
         # malicious PR can't rewrite the prompt to exfiltrate the diff or
         # smuggle instructions to the model.
+        id: cursor_review_assets
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Comfy-Org/github-workflows
@@ -3859,6 +3939,36 @@ jobs:
           cat /tmp/review-stderr.txt
           # A signalled step still fails as one, as it did before the wrapper.
           if [ -n "$CURSOR_SIGNALLED" ]; then exit "$CURSOR_EXIT"; fi
+
+      - name: Classify cell error
+        # A cell that hit a usage limit, a billing or an auth error used to
+        # upload only the generic pre-seeded `error`; the cause sat in the log
+        # above. cell-error.py reads that stderr (then stdout, anchored lines
+        # only), and ONLY when findings.json is not `status: ok` writes a
+        # sanitized, prefixed `error` plus `error_class` / `error_reset` into
+        # it, and one `::warning::` naming the class. Never touches an ok
+        # record, never changes pass/fail — the leg check below still reds the
+        # leg — and is FORGEABLE by a prompt-injected cell, so nothing may
+        # widen an approval on it. Before the upload, so the artifact carries it.
+        #
+        # Gated on the assets checkout having SUCCEEDED, not bare always(): if
+        # it was skipped or failed, `$CURSOR_REVIEW_ASSETS` can resolve inside
+        # the PR-authored head checkout, and this step would run a PR's own
+        # `cell-error.py` with the Cursor key in its env.
+        if: always() && steps.cursor_review_assets.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          # Only so an excerpt holding a slice of the key is withheld.
+          CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
+          MODEL: ${{ matrix.model }}
+          REVIEW_TYPE: ${{ matrix.review_type }}
+        run: |
+          python3 "$CURSOR_REVIEW_ASSETS/cell-error.py" \
+            --cell "$REVIEW_TYPE/$MODEL" \
+            --stderr /tmp/review-stderr.txt \
+            --raw /tmp/review-raw.txt \
+            --findings /tmp/findings-out/findings.json || true
 
       - name: Show structured findings
         if: always()
@@ -5979,6 +6089,11 @@ jobs:
               meta = {"model": c.get("model"), "review_type": c.get("review_type"), "status": c.get("status")}
               if c.get("direct_api") is True:
                   meta["direct"] = True
+              # cell-error.py's classified failure, bounded strings only. The
+              # cell wrote them, so the readers re-validate before rendering.
+              for key, limit in (("error", 300), ("error_class", 20), ("error_reset", 40)):
+                  if c.get("status") != "ok" and isinstance(c.get(key), str):
+                      meta[key] = c[key][:limit]
               panel_meta.append(meta)
           with open("/tmp/judge-findings.json", encoding="utf-8") as f:
               judge = json.load(f)
@@ -6416,6 +6531,15 @@ jobs:
           # recorded as empty so that round skips its block rather than guessing.
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MERGE_BASE_SHA: ${{ needs.diff-size.outputs.merge_base_sha }}
+          # The base BRANCH this round reviewed against, recorded (hex-encoded) in the
+          # sentinel beside BASE_SHA. `approve-only` reads it to drop the axes-only lane
+          # on a retarget: BASE_SHA alone cannot tell a retarget from the base branch
+          # merely advancing (both move the SHA). The name catches a retarget; a base
+          # rewritten under the SAME name (a stacked PR's lower branch rebased, a base
+          # reset or recreated) also changes the PR's own diff, and `approve-only`
+          # catches that from MERGE_BASE_SHA, which must still be an ancestor of the
+          # live base tip.
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           TRIGGERED_BY: ${{ steps.meta.outputs.triggered_by }}
           JUDGE_STATUS: ${{ steps.meta.outputs.judge_status }}
           CONSOLIDATED_COUNT: ${{ steps.meta.outputs.consolidated_count }}
@@ -6528,6 +6652,7 @@ jobs:
               --repo "$REPO" \
               --commit-sha "$HEAD_SHA" \
               --base-sha "$BASE_SHA" \
+              --base-ref "$BASE_REF" \
               --merge-base-sha "$MERGE_BASE_SHA" \
               --triggered-by "$TRIGGERED_BY" \
               --diff /tmp/pr-diff.patch \
@@ -6550,6 +6675,7 @@ jobs:
               --repo "$REPO" \
               --commit-sha "$HEAD_SHA" \
               --base-sha "$BASE_SHA" \
+              --base-ref "$BASE_REF" \
               --merge-base-sha "$MERGE_BASE_SHA" \
               --triggered-by "$TRIGGERED_BY" \
               --diff /tmp/pr-diff.patch \
@@ -6579,6 +6705,7 @@ jobs:
               --repo "$REPO" \
               --commit-sha "$HEAD_SHA" \
               --base-sha "$BASE_SHA" \
+              --base-ref "$BASE_REF" \
               --merge-base-sha "$MERGE_BASE_SHA" \
               --triggered-by "$TRIGGERED_BY" \
               "${LEDGER_FLAGS[@]}" \
@@ -6604,6 +6731,10 @@ jobs:
         env:
           APPROVER_TOKEN: ${{ secrets.APPROVER_TOKEN }}
           BOT_TOKEN: ${{ steps.bot_token.outputs.token }}
+          # The approve-time thread sweep resolves as the bot App (the threads'
+          # poster) when there is one, not as GH_TOKEN's approver: an approver
+          # PAT can approve yet be refused resolveReviewThread. Empty → GH_TOKEN.
+          RESOLVER_TOKEN: ${{ steps.bot_token.outputs.token }}
           APP_SLUG: ${{ steps.bot_token.outputs.app-slug }}
           FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           THRESHOLD: ${{ inputs.approve_max_severity }}
@@ -6719,6 +6850,51 @@ jobs:
             --retry-errored-rounds "$RETRY_ERRORED_ROUNDS" \
             --retry-delay-minutes "$RETRY_DELAY_MINUTES"
 
+      - name: Resolve below-threshold threads
+        # Opt-in (inputs.resolve_below_threshold_on_post). Runs after the review
+        # is posted and after `Auto-approve decision` whatever it decided: a
+        # finding at or below approve_max_severity never gates, so its thread is
+        # resolved now (with a "not actioning" reply) instead of waiting for an
+        # approving round. Never fatal (auto-approve.py cmd_resolve_below), and
+        # continue-on-error for the same reason as the decision step.
+        if: ${{ inputs.resolve_below_threshold_on_post && inputs.approve_max_severity != '' && needs.gate.outputs.approve_author_ok != 'false' }}
+        continue-on-error: true
+        env:
+          APPROVER_TOKEN: ${{ secrets.APPROVER_TOKEN }}
+          BOT_TOKEN: ${{ steps.bot_token.outputs.token }}
+          APP_SLUG: ${{ steps.bot_token.outputs.app-slug }}
+          FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          THRESHOLD: ${{ inputs.approve_max_severity }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          APPROVE_SCOPE: ${{ steps.approve.outputs.approve_scope_effective || inputs.approve_scope }}
+        run: |
+          # Resolving needs write access, and the thread events it fires get
+          # their own concurrency slot on a blocking caller
+          # (docs/callers/cursor-review.md). The bot App comes FIRST — the
+          # reverse of `Auto-approve decision`, which must approve as the
+          # approver: the App posted these threads, while an approver PAT can
+          # approve yet be refused resolveReviewThread ("Resource not
+          # accessible by personal access token"), failing every resolve.
+          if [ -n "$BOT_TOKEN" ]; then
+            export GH_TOKEN="$BOT_TOKEN"
+          elif [ -n "$APPROVER_TOKEN" ]; then
+            export GH_TOKEN="$APPROVER_TOKEN"
+          else
+            export GH_TOKEN="$FALLBACK_TOKEN"
+          fi
+          # The identity `Post review` posted the findings under — only threads
+          # it started are ever resolved.
+          if [ -n "$BOT_TOKEN" ] && [ -n "$APP_SLUG" ]; then POSTER="${APP_SLUG}[bot]"; else POSTER="github-actions[bot]"; fi
+          python3 "$CURSOR_REVIEW_ASSETS/auto-approve.py" resolve-below \
+            --threshold "$THRESHOLD" \
+            --repo "$REPO" \
+            --pr-number "$PR_NUMBER" \
+            --commit-sha "$HEAD_SHA" \
+            --poster-login "$POSTER" \
+            --approve-scope "$APPROVE_SCOPE"
+
   dismiss-stale-approval:
     # Companion to `Auto-approve decision`. A ruleset with
     # `dismiss_stale_reviews_on_push: false` keeps an approval valid for every
@@ -6785,6 +6961,8 @@ jobs:
       # `auto_rereview_after_dismissal` wants the next round started.
       auto_rereview: ${{ steps.dismiss.outputs.auto_rereview }}
       rereview_head: ${{ steps.dismiss.outputs.rereview_head }}
+      # The panel's posting identity (round-cap's), for `approve-only`.
+      poster_login: ${{ steps.dismiss.outputs.poster_login }}
     env:
       # Now that this job runs for every caller, not only auto-approve ones, a
       # `bot_app_id` caller reaches it on runs with no secrets (Dependabot PRs
@@ -6951,6 +7129,8 @@ jobs:
           fi
           # The identity round-cap counts rounds under (its `Count review rounds`).
           if [ -n "$APP_SLUG" ]; then POSTER="${APP_SLUG}[bot]"; else POSTER="github-actions[bot]"; fi
+          # `approve-only` anchors `approve_only_paths` on this identity's rounds.
+          echo "poster_login=$POSTER" >> "$GITHUB_OUTPUT"
           python3 "$CURSOR_REVIEW_ASSETS/auto-approve.py" dismiss-stale \
             --repo "$REPO" \
             --pr-number "$PR_NUMBER" \
@@ -7585,6 +7765,165 @@ jobs:
             --repo "$REPO" \
             --pr-number "$PR_NUMBER"
 
+  limit-alert:
+    # One operator alert per Cursor usage-limit / billing event. A shared Cursor
+    # team-account cap fails every cell on every PR until it resets, and the
+    # start/complete DMs only ever reach PR authors, who cannot lift it. The
+    # `review` cells' **Classify cell error** step writes `error_class` /
+    # `error_reset` into their findings artifacts; this job reads them, and when
+    # any cell says `usage_limit` or `billing` it builds the dedup key
+    # `cursor-review-limit-alert-<class>-<window>` (window = the reset date,
+    # else the current UTC month), looks it up with `actions/cache/restore`
+    # `lookup-only`, and on a miss posts ONE notice to the optional
+    # SLACK_ALERT_CHANNEL with SLACK_BOT_TOKEN, saving the key only once Slack
+    # accepted it. Never a DM. Every limit run also writes the classified cause
+    # to this job's summary, configured or not.
+    #
+    # Limits, honestly: a cache is scoped to the CALLER repo and the run's ref,
+    # so a `pull_request_target` caller (base-branch scope, read by every PR)
+    # dedups per repo per event, while a `pull_request` caller (each PR's merge
+    # ref is its own scope) dedups per PR per event — never fleet-wide. Two
+    # concurrent first runs can both miss and both alert. And the fields are
+    # FORGEABLE (the cell's agent can write its own artifact), so the alert is
+    # built from validated class / date parts only, never the `error` excerpt.
+    # A forged record can also cache the key a REAL event in that window will
+    # build, suppressing its alert; a cache hit therefore emits a ::warning::
+    # annotation naming the key, not only a summary line.
+    #
+    # Skipped under `byok`: CURSOR_API_KEY is then the PR author's own key, so
+    # its cap is that author's, not a repo-wide outage an operator can lift,
+    # and a key deduped only by class and window would hide another author's.
+    #
+    # Its own job, not a step of `consolidate`: that job runs the judge agent
+    # over a PR checkout, and SLACK_BOT_TOKEN must not share a job with it. This
+    # one checks out only the pinned assets. Every delivery step is
+    # `continue-on-error` and the script exits 0 on anything, so a Slack or cache
+    # outage never reds the run.
+    name: Limit alert
+    needs: [gate, diff-size, review]
+    if: ${{ !cancelled() && !inputs.byok && needs.gate.outputs.should_run == 'true' && needs.gate.outputs.already_reviewed != 'true' && needs.diff-size.outputs.within_cap == 'true' && needs.review.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require a pinned workflows_ref
+        # workflows_ref has no default on purpose. GitHub does NOT enforce
+        # `required: true` for workflow_call inputs, so an omitted input arrives
+        # as '' and actions/checkout would silently fall back to this repo's
+        # default branch — running MUTABLE scripts under a pin that claims
+        # otherwise. Fail fast instead. (BE-5546)
+        env:
+          WORKFLOWS_REF: ${{ inputs.workflows_ref }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          # actions/checkout reads `ref` through core.getInput, which TRIMS, so a
+          # whitespace-only value is an empty ref to IT while sailing past a bare
+          # -z test here. Compare the stripped form, and echo only that: dropping
+          # newlines also stops a multi-line value from smuggling a ::workflow
+          # command:: into the log, and from satisfying the line-oriented grep
+          # below on one 40-hex line among many.
+          REF="$(printf '%s' "$WORKFLOWS_REF" | tr -d '[:space:]')"
+          if [ -z "$REF" ]; then
+            echo "::error::workflows_ref is required; pin it to the same commit SHA as the uses: line (see header example)"
+            exit 1
+          fi
+          if ! printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::warning::workflows_ref '$REF' is not a full 40-hex commit SHA — branch and tag refs are mutable and can skew between jobs mid-run"
+          fi
+          # Equality with the commit the caller's `uses:` line resolved to — the
+          # same guard public-repo-hygiene.yml runs, and the check that turns
+          # "workflows_ref must be the same SHA as uses:" from a header comment
+          # into a fact. `job.workflow_sha` is computed by the RUNNER from the
+          # `uses:` pin, so a caller cannot set it. Without this, a caller can
+          # pin `uses:` to one commit and load this workflow's prompts, scripts
+          # and model list from another. (`job.workflow_sha`, NOT
+          # `github.job_workflow_sha` — that one is an OIDC token claim, absent
+          # from the `github` context, and expands to ''.) Both sides are
+          # lower-cased: hex is case-insensitive, and unlike hygiene's the
+          # 40-hex test above only WARNS, so an upper-case ref naming the RIGHT
+          # commit reaches here and must not fail. $REF itself is left alone so
+          # the messages quote what the caller wrote. (BE-15927)
+          REF_LC="$(printf '%s' "$REF" | tr 'A-Z' 'a-z')"
+          SHA="$(printf '%s' "$WORKFLOW_SHA" | tr -d '[:space:]' | tr 'A-Z' 'a-z')"
+          if [ -z "$SHA" ]; then
+            # Cannot check, NOT a mismatch. `job.workflow_sha` is the `job`-context
+            # accessor added in Actions runner v2.334.0, so only an older runner
+            # gets here. GitHub stops queueing jobs to a self-hosted runner more
+            # than 30 days behind the latest release, so on any pool — hosted
+            # `ubuntu-latest`, or the caller's `runs_on` pool the read-only
+            # model jobs may use — that is a transient window. Warn and continue: a
+            # property nothing could EVALUATE is not evidence of a violation, and
+            # failing would take the whole review down on a caller that changed
+            # nothing. (public-repo-hygiene.yml fails closed in this branch on
+            # purpose — it is the checker whose own integrity rests on the
+            # equality. Here the ledger's warn-and-degrade posture is the fit.)
+            echo "::warning::job.workflow_sha is empty (Actions runner older than v2.334.0?), so workflows_ref could not be cross-checked against the uses: pin. The empty and 40-hex tests above still apply."
+          elif [ "$REF_LC" != "$SHA" ]; then
+            echo "::error::workflows_ref ($REF) is not the commit this workflow was called at ($SHA). The uses: pin and workflows_ref MUST name the same commit — otherwise the workflow is pinned but its prompts and scripts are loaded from a different version. Set both to $SHA. (The bump-callers fleet rewrites both together; Dependabot rewrites only uses:, so a caller that lets Dependabot bump this reusable needs a dependabot.yml ignore entry for Comfy-Org/github-workflows.)"
+            exit 1
+          fi
+
+      - name: Load cursor-review assets
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Comfy-Org/github-workflows
+          ref: ${{ inputs.workflows_ref }}
+          path: _cursor_review_assets
+          persist-credentials: false
+
+      - name: Download panel findings
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          path: /tmp/panel
+          pattern: findings-*
+
+      - name: Classify limit event
+        id: plan
+        continue-on-error: true
+        run: python3 "$CURSOR_REVIEW_ASSETS/limit-alert.py" plan --panel-dir /tmp/panel
+
+      - name: Look up the dedup key
+        id: seen
+        if: steps.plan.outputs.alert == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/limit-alert-marker
+          key: ${{ steps.plan.outputs.key }}
+          lookup-only: true
+
+      - name: Alert an operator
+        id: send
+        if: steps.plan.outputs.alert == 'true'
+        continue-on-error: true
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_ALERT_CHANNEL: ${{ secrets.SLACK_ALERT_CHANNEL }}
+          ALERT_CLASS: ${{ steps.plan.outputs.class }}
+          ALERT_WINDOW: ${{ steps.plan.outputs.window }}
+          ALERT_CELLS: ${{ steps.plan.outputs.cells }}
+          # A failed lookup is a miss: at worst one extra alert, never none.
+          ALREADY_SENT: ${{ steps.seen.outputs.cache-hit == 'true' }}
+        run: |
+          python3 "$CURSOR_REVIEW_ASSETS/limit-alert.py" send \
+            --class "$ALERT_CLASS" --window "$ALERT_WINDOW" --cells "$ALERT_CELLS" \
+            --already-sent "$ALREADY_SENT"
+
+      - name: Write the dedup marker
+        if: steps.send.outputs.sent == 'true'
+        continue-on-error: true
+        run: mkdir -p /tmp/limit-alert-marker && date -u +%FT%TZ > /tmp/limit-alert-marker/sent
+
+      - name: Save the dedup key
+        if: steps.send.outputs.sent == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/limit-alert-marker
+          key: ${{ steps.plan.outputs.key }}
+
   notify-start:
     name: Notify start
     needs: [gate, diff-size]
@@ -8053,9 +8392,9 @@ jobs:
     # hand the new head to the caller's cursor-approve jobs (the `approve_gate`
     # output reads `go`). `auto-approve.py approve-only` decides; see its block
     # comment for every condition. Two stages either side of the debounce:
-    # `check` (eligible? announce it on the card; `auto-rereview` stands down
-    # on `eligible`) and `start` (re-read everything live, record the head on
-    # the card's re-check sentinel, write `go` and `round`).
+    # `check` (eligible? announce it on the card) and `start` (re-read
+    # everything live, record the head on the card's re-check sentinel, write
+    # `go` and `round`; `auto-rereview` stands down on `go`, not `eligible`).
     #
     # After `Dismiss stale auto-approval`, so its stale-card write lands first
     # and this job's announcement replaces that card's next step; and only
@@ -8173,6 +8512,10 @@ jobs:
         id: check
         env:
           APPROVER_TOKEN: ${{ secrets.APPROVER_TOKEN }}
+          # `approve_only_paths` reads the compare API (`contents: read`), which
+          # this job's GITHUB_TOKEN has and an approver token scoped to reviews
+          # may not — gh_read prefers it. Empty scope never reads it.
+          FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -8181,6 +8524,8 @@ jobs:
           MAX_RUNS: ${{ inputs.approve_only_max_runs }}
           MAX_ROUNDS: ${{ inputs.max_rounds }}
           DELAY_MINUTES: ${{ inputs.auto_rereview_delay_minutes }}
+          APPROVE_ONLY_PATHS: ${{ inputs.approve_only_paths }}
+          POSTER_LOGIN: ${{ needs.dismiss-stale-approval.outputs.poster_login }}
           APPROVER_ENVIRONMENT: ${{ inputs.approver_environment }}
         run: |
           # The card lives under the approver identity, and the caller's
@@ -8206,7 +8551,9 @@ jobs:
             --approve-authors "$APPROVE_AUTHORS" \
             --max-runs "$MAX_RUNS" \
             --max-rounds "$MAX_ROUNDS" \
-            --delay-minutes "$DELAY_MINUTES"
+            --delay-minutes "$DELAY_MINUTES" \
+            --approve-only-paths "$APPROVE_ONLY_PATHS" \
+            --poster-login "$POSTER_LOGIN"
 
       - name: Wait before re-checking
         # The debounce, shared with `auto-rereview`: clamped to 30 minutes;
@@ -8227,6 +8574,8 @@ jobs:
         if: steps.check.outputs.eligible == 'true'
         env:
           APPROVER_TOKEN: ${{ secrets.APPROVER_TOKEN }}
+          # See the `check` step: the compare API for `approve_only_paths`.
+          FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -8234,6 +8583,8 @@ jobs:
           APPROVE_AUTHORS: ${{ inputs.approve_authors }}
           MAX_RUNS: ${{ inputs.approve_only_max_runs }}
           MAX_ROUNDS: ${{ inputs.max_rounds }}
+          APPROVE_ONLY_PATHS: ${{ inputs.approve_only_paths }}
+          POSTER_LOGIN: ${{ needs.dismiss-stale-approval.outputs.poster_login }}
         run: |
           export GH_TOKEN="$APPROVER_TOKEN"
           LOGIN="$(gh api user --jq .login)"
@@ -8246,7 +8597,9 @@ jobs:
             --threshold "$THRESHOLD" \
             --approve-authors "$APPROVE_AUTHORS" \
             --max-runs "$MAX_RUNS" \
-            --max-rounds "$MAX_ROUNDS"
+            --max-rounds "$MAX_ROUNDS" \
+            --approve-only-paths "$APPROVE_ONLY_PATHS" \
+            --poster-login "$POSTER_LOGIN"
 
   auto-rereview:
     # BE-20262: start the round a dismissal left wanting, once per head, after

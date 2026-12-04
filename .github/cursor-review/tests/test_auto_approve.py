@@ -2636,6 +2636,188 @@ class AutoResolveWiringTest(unittest.TestCase):
 
 
 
+
+class ResolveBelowPlanTest(unittest.TestCase):
+    """plan_thread_resolution(all_or_nothing=False): the `resolve-below` path."""
+
+    def test_eligible_threads_are_planned_past_an_open_blocker(self):
+        for blocker in (thread("hi", "high"), thread("med", "medium"), thread("bare", None)):
+            with self.subTest(blocker=blocker["id"]):
+                todo, counts = AA.plan_thread_resolution(
+                    [thread("ok", "low"), thread("ok2", "nit"), blocker], POSTER, "low", all_or_nothing=False)
+                self.assertEqual([t["id"] for t, _ in todo], ["ok", "ok2"])
+                self.assertEqual(counts["resolved"], 2)
+
+    def test_per_thread_rules_are_unchanged(self):
+        todo, _ = AA.plan_thread_resolution([
+            thread("med", "medium"), thread("human-replied", "low", repliers=["alice"]),
+            thread("human-started", "low", author="alice"), thread("bare", None),
+            thread("already", "low", resolved=True),
+        ], POSTER, "low", all_or_nothing=False)
+        self.assertEqual(todo, [])
+
+    def test_default_is_still_all_or_nothing(self):
+        todo, _ = AA.plan_thread_resolution([thread("ok", "low"), thread("med", "medium")], POSTER, "low")
+        self.assertEqual(todo, [])
+
+
+class ResolveBelowCommandTest(unittest.TestCase):
+    """cmd_resolve_below: resolve + 'not actioning' reply after any round."""
+
+    def run_cmd(self, threads, labels=(), threshold="low", poster=POSTER, pr_error=None, labels_raw=None):
+        self.mutations = []
+        fake_graphql = graphql_fake(self.mutations, threads)
+
+        def fake_gh(args, payload=None):
+            if args[:2] == ["api", "graphql"]:
+                return fake_graphql(args)
+            if pr_error:
+                raise pr_error
+            pr = {"head": {"sha": SHA}, "base": {"ref": "main"},
+                  "labels": labels_raw if labels_raw is not None else [{"name": n} for n in labels]}
+            return json.dumps(pr)
+
+        args = argparse.Namespace(threshold=threshold, repo="o/r", pr_number="1", commit_sha=SHA,
+                                  poster_login=poster, approve_scope="full")
+        with mock.patch.object(AA, "gh", fake_gh), \
+                mock.patch.object(AA, "_load_gate_unresolved", lambda: GATE), \
+                mock.patch.object(GATE, "iter_threads", lambda *a: iter(threads)), \
+                mock.patch.object(AA, "emit", lambda *a: None):
+            return AA.cmd_resolve_below(args)
+
+    def test_a_thread_reopened_after_an_auto_resolve_is_left_alone(self):
+        # The App's own marker reply does not trip only_poster_spoke, so a
+        # person who unresolves the thread must not see it re-resolved (and
+        # re-replied) every round.
+        t = thread("R", "low", repliers=[POSTER])
+        t["participants"]["nodes"][1]["body"] = "Not actioning: Low finding.\n\n" + AA.AUTO_RESOLVE_MARKER
+        self.assertEqual(self.run_cmd([t]), 0)
+        self.assertEqual([(k, tid) for k, tid, _ in self.mutations], [("recheck", "R")])
+
+    def test_recheck_query_reads_comment_bodies(self):
+        self.assertIn("nodes { author { __typename login } body }", AA.THREAD_RECHECK_QUERY)
+
+    def test_resolves_low_and_nit_while_a_medium_is_open(self):
+        rc = self.run_cmd([thread("M", "medium"), thread("L", "low"), thread("N", "nit")])
+        self.assertEqual(rc, 0)
+        self.assertEqual([(k, t) for k, t, _ in self.mutations],
+                         [("recheck", "L"), ("resolve", "L"), ("reply", "L"),
+                          ("recheck", "N"), ("resolve", "N"), ("reply", "N")])
+        reply = self.mutations[2][2]
+        self.assertIn(AA.AUTO_RESOLVE_MARKER, reply)
+        self.assertIn("Not actioning: Low finding, at or below this repo's `low` blocking threshold", reply)
+
+    def test_threshold_medium_resolves_mediums_too(self):
+        self.run_cmd([thread("M", "medium"), thread("H", "high")], threshold="medium")
+        self.assertEqual([t for k, t, _ in self.mutations if k == "resolve"], ["M"])
+
+    def test_hand_off_or_skip_label_resolves_nothing(self):
+        for label in (AA.HUMAN_REVIEW_LABEL, AA.SKIP_REVIEW_LABEL):
+            with self.subTest(label=label):
+                self.assertEqual(self.run_cmd([thread("L", "low")], labels=[label]), 0)
+                self.assertEqual(self.mutations, [])
+
+    def test_unreadable_pr_or_labels_resolves_nothing(self):
+        self.assertEqual(self.run_cmd([thread("L", "low")], pr_error=RuntimeError("boom")), 0)
+        self.assertEqual(self.mutations, [])
+        self.assertEqual(self.run_cmd([thread("L", "low")], labels_raw=True), 0)
+        self.assertEqual(self.mutations, [])
+
+    def test_bad_threshold_resolves_nothing(self):
+        self.assertEqual(self.run_cmd([thread("L", "low")], threshold="bogus"), 0)
+        self.assertEqual(self.mutations, [])
+
+
+class ResolveBelowWiringTest(unittest.TestCase):
+    """The opt-in step: gated, after the decision, never failing the job."""
+
+    def setUp(self):
+        with open(WORKFLOW_PATH, encoding="utf-8") as f:
+            self.src = f.read()
+        start = self.src.index("      - name: Resolve below-threshold threads")
+        self.step = self.src[start: self.src.index("\n  dismiss-stale-approval:", start)]
+
+    def test_input_is_opt_in(self):
+        block = self.src[self.src.index("      resolve_below_threshold_on_post:"):]
+        block = block[: block.index("      approve_max_failed_reviewers:")]
+        self.assertIn("type: boolean", block)
+        self.assertIn("default: false", block)
+
+    def test_step_is_gated_and_non_fatal(self):
+        self.assertIn("inputs.resolve_below_threshold_on_post && inputs.approve_max_severity != ''", self.step)
+        self.assertIn("needs.gate.outputs.approve_author_ok != 'false'", self.step)
+        self.assertIn("continue-on-error: true", self.step)
+        self.assertLess(self.src.index("auto-approve.py\" decide"), self.src.index("auto-approve.py\" resolve-below"))
+
+    def test_step_passes_the_poster_login(self):
+        self.assertIn('--poster-login "$POSTER"', self.step)
+        self.assertIn('if [ -n "$BOT_TOKEN" ] && [ -n "$APP_SLUG" ]; then POSTER="${APP_SLUG}[bot]"; '
+                      'else POSTER="github-actions[bot]"; fi', self.step)
+
+    def test_step_resolves_as_the_bot_app_before_the_approver(self):
+        # An approver PAT can approve yet be refused resolveReviewThread
+        # ("Resource not accessible by personal access token"), which failed
+        # every resolve; the App posted the threads, so it resolves them.
+        bot = self.step.index('export GH_TOKEN="$BOT_TOKEN"')
+        approver = self.step.index('export GH_TOKEN="$APPROVER_TOKEN"')
+        fallback = self.step.index('export GH_TOKEN="$FALLBACK_TOKEN"')
+        self.assertLess(bot, approver)
+        self.assertLess(approver, fallback)
+        self.assertIn('if [ -n "$BOT_TOKEN" ]; then\n            export GH_TOKEN="$BOT_TOKEN"', self.step)
+
+    def test_decide_step_keeps_approving_as_the_approver(self):
+        # The approval itself must stay with APPROVER_TOKEN (only it satisfies
+        # the ruleset); only its thread sweep moves to the App (RESOLVER_TOKEN).
+        start = self.src.index("      - name: Auto-approve decision")
+        step = self.src[start: self.src.index("      - name: Resolve below-threshold threads", start)]
+        self.assertLess(step.index('export GH_TOKEN="$APPROVER_TOKEN"'), step.index('export GH_TOKEN="$BOT_TOKEN"'))
+        self.assertIn("RESOLVER_TOKEN: ${{ steps.bot_token.outputs.token }}", step)
+
+
+class ResolverTokenTest(unittest.TestCase):
+    """resolve_eligible_threads runs every call as RESOLVER_TOKEN when set."""
+
+    def run_resolve(self, env):
+        seen = []
+        mutations = []
+        fake_graphql = graphql_fake(mutations, [thread("T1", "low")])
+
+        def fake_gh(args, payload=None):
+            seen.append(os.environ.get("GH_TOKEN"))
+            return fake_graphql(args)
+
+        def fake_iter(owner, name, pr):
+            seen.append(os.environ.get("GH_TOKEN"))
+            return iter([thread("T1", "low")])
+
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(AA, "gh", fake_gh), \
+                mock.patch.object(AA, "_load_gate_unresolved", lambda: GATE), \
+                mock.patch.object(GATE, "iter_threads", fake_iter), \
+                mock.patch.object(AA, "emit", lambda *a: None):
+            if "RESOLVER_TOKEN" not in env:
+                os.environ.pop("RESOLVER_TOKEN", None)
+            counts = AA.resolve_eligible_threads("o/r", "1", POSTER, "low", SHA)
+            after = os.environ.get("GH_TOKEN")
+        return counts, seen, after, [k for k, _, _ in mutations]
+
+    def test_resolver_token_is_used_for_every_call_and_restored(self):
+        counts, seen, after, kinds = self.run_resolve({"GH_TOKEN": "approver-pat", "RESOLVER_TOKEN": "app-token"})
+        self.assertEqual(counts[AA.RESOLVED], 1)
+        self.assertEqual(kinds, ["recheck", "resolve", "reply"])
+        self.assertEqual(set(seen), {"app-token"})
+        self.assertEqual(after, "approver-pat")
+
+    def test_without_resolver_token_the_ambient_token_is_used(self):
+        _, seen, after, _ = self.run_resolve({"GH_TOKEN": "approver-pat"})
+        self.assertEqual(set(seen), {"approver-pat"})
+        self.assertEqual(after, "approver-pat")
+
+    def test_empty_resolver_token_falls_back_to_the_ambient_token(self):
+        _, seen, _, _ = self.run_resolve({"GH_TOKEN": "approver-pat", "RESOLVER_TOKEN": ""})
+        self.assertEqual(set(seen), {"approver-pat"})
+
+
 CARD = AA._load_card()
 APPROVER = "cursor-approver"
 
@@ -3167,6 +3349,9 @@ class ApproveExternalResolveScopeTest(unittest.TestCase):
         fake_graphql = graphql_fake(self.mutations, threads)
 
         def fake_gh(args, payload=None):
+            if args[:2] == ["api", "graphql"] and not any(a.startswith("threadId=") for a in args):
+                # list_reviews (the base-rewrite check's panel round): none posted.
+                return graphql_reviews([])
             if args[:2] == ["api", "graphql"]:
                 return fake_graphql(args)
             if args[:3] == ["api", "-X", "POST"]:
@@ -4916,6 +5101,10 @@ class ApprovalMergeBaseTest(unittest.TestCase):
             if isinstance(self.reviews, Exception):
                 raise self.reviews
             return graphql_reviews(self.reviews)
+        if args[1:2] == [f"repos/o/r/compare/{self.MERGE_BASE}...{self.BASE_SHA}"]:
+            # approve-external's base-rewrite check: the base fast-forwarded past
+            # the round's merge base, which is what `behind_by: 2` below means.
+            return json.dumps({"status": "ahead", "behind_by": 0, "ahead_by": 2})
         if len(args) == 2 and args[1].startswith("repos/o/r/compare/"):
             self.compares.append(args[1])
             if isinstance(self.compare_answer, Exception):

@@ -54,7 +54,8 @@ Prompts and scripts live in [`.github/cursor-review/`](../../.github/cursor-revi
 | `secrets.CURSOR_API_KEY` | **Required.** Org-level in Comfy-Org. With `byok`, the PR author's own key instead — see [BYOK](#byok). |
 | `secrets.OPENAI_API_KEY` | Optional. Only read when `openai_direct_model` is set; use a project-scoped service-account key with a spend limit. |
 | `secrets.ANTHROPIC_API_KEY` | Optional. Only used when `anthropic_direct_model` or `judge_direct_model` is set; use a key scoped to its own Anthropic workspace with a spend limit, never a personal key. A key that hits that limit falls back to Cursor for the run (see `anthropic_direct_model`). |
-| `secrets.SLACK_BOT_TOKEN` | Optional. Without it the review still posts; only the DMs are skipped. |
+| `secrets.SLACK_BOT_TOKEN` | Optional. Without it the review still posts; only the DMs (and the limit alert) are skipped. |
+| `secrets.SLACK_ALERT_CHANNEL` | Optional. A Slack channel id (e.g. `C0123456789`; the bot needs `chat:write`, `channels:read` for a public or `groups:read` for a private channel, and must be in the channel) that gets ONE alert per Cursor usage-limit / billing event, sent with `SLACK_BOT_TOKEN` — never a DM. Deduped through your repo's Actions cache: once per repo per event under `pull_request_target`, once per PR per event under `pull_request`, and two simultaneous first runs can both alert. A `C…`/`G…` channel id only (a DM or user id is refused, and `conversations.info` must confirm it is not a multi-person DM; an unconfirmed channel gets nothing), and skipped under `byok`. Unset → the cause is written to the **Limit alert** job summary only. See [Operator alert](../../.github/cursor-review/README.md#operator-alert-one-notice-per-cursor-limit-event). |
 | `vars.REVIEW_BOT_APP_ID` + `secrets.BOT_APP_PRIVATE_KEY` | Optional. Posts the review as your App instead of `github-actions[bot]`. |
 | A review label | Default `cursor-review`. Create it in your repo. |
 
@@ -96,6 +97,7 @@ jobs:
     secrets:
       CURSOR_API_KEY: ${{ secrets.CURSOR_API_KEY }}
       SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      SLACK_ALERT_CHANNEL: ${{ secrets.SLACK_ALERT_CHANNEL }}   # optional
       BOT_APP_PRIVATE_KEY: ${{ secrets.BOT_APP_PRIVATE_KEY }}
 ```
 
@@ -138,6 +140,7 @@ pull-requests: write   # posting the consolidated review (and, at the round cap,
 | `approve_authors` | `''` (everyone) | Per-author opt-in for auto-approve: a comma- or space-separated list of GitHub logins (case-insensitive, leading `@` ignored). A PR whose author is not listed gets auto-approve **off** — `approve_gate` is `off`, no APPROVE or REQUEST_CHANGES is posted, the decision note says *auto-approve not enabled for author `<login>`* — while the panel still reviews and posts its threads and the approver withdraws its own earlier approvals and dismisses its own REQUEST_CHANGES, since narrowing the list moves no head SHA. Empty means every author; a non-empty list that names nobody (`,`, `@`) fails closed and auto-approves no one. See [auto-approve](#auto-approve). No effect without `approve_max_severity`. |
 | `approve_scope` | `delta` | What an auto-approve round after the first gates on. `delta`: a finding above `approve_max_severity` blocks only when it sits inside a hunk of the verified incremental block (the changes since the last reviewed commit), re-raises an earlier finding whose thread is still unresolved (the judge names that thread in `repeat_of`, or the finding sits on the path and line of an earlier round's thread that is still open — so a re-raise of an unanswered thread gates without a `repeat_of`), or is High/Critical anywhere in the reviewed diff. Every other finding is still posted, as a thread marked *Outside this round's changes: not blocking auto-approve*, and is never auto-resolved — it stays open for a human (and still counts for the `blocking` gate). Round 1, an incremental block that was unavailable or discarded, an empty one (a pure rebase, or no new-side hunk), one naming a path that cannot be parsed, an unknown prior-review ledger, and a list of earlier open threads that could not be read all fail closed to `full`; so does an explicitly empty value (only the input's own default picks `delta`). The decision note states the scope used, the gating vs non-gating counts, and why each gating finding gated. `full`: every finding counts wherever it sits (the behaviour before this input). The panel reviews the full diff either way. No effect without `approve_max_severity`. |
 | `defer_approval` | `false` | Only for a caller that runs [cursor-approve](cursor-approve.md) after this workflow: a round that would approve still reports `approve_gate` = `pass`, but posts **no** approval and resolves no thread, and withdraws the approver's own earlier auto-approvals and requests for changes instead — so cursor-approve's decide is the only approver. Requests changes as usual. No effect without `approve_max_severity`. |
+| `resolve_below_threshold_on_post` | `false` | Opt-in: after every posted round, whatever it decided (approve, request changes, no decision, or deferred), resolve the posting identity's own threads at or below `approve_max_severity` with a "not actioning" reply, instead of waiting for an approving round with nothing above the threshold open. Same per-thread rules as the approve-time sweep; nothing while `needs-human-review` / `skip-cursor-review` is on the PR. Resolves as the `bot_app_id` App first (it posted the threads), then `APPROVER_TOKEN`, then `GITHUB_TOKEN`. See [auto-approve](#auto-approve). No effect without `approve_max_severity`. |
 | `approve_max_failed_reviewers` | `0` | How many panel reviewers may **error** (the cell ran but failed, timed out, or never uploaded) before auto-approve withholds its decision. `0` keeps the strict rule: any reviewer that did not complete means no decision. `N` tolerates up to N errored reviewers and names them in the decision (e.g. "approved with 1/6 reviewers errored: `<model>:edge-case`"). See [auto-approve](#auto-approve). No effect without `approve_max_severity`. |
 | `rereview_command` | `''` (off) | A comment command, e.g. `/review`, that asks for ANOTHER round on the **same commit**. Empty leaves the same-commit dedupe absolute. Set the same value on [`cursor-review-auto-label.yml`](cursor-review-auto-label.md) — that half turns the comment into the label event, this half stops the dedupe from skipping the round it starts; setting only one is a silent no-op. Authorized = an `OWNER` / `MEMBER` / `COLLABORATOR` association on the comment. One request buys one round, and `max_rounds` still applies. See [below](#asking-for-another-round-on-the-same-commit). |
 | `auto_retry_errored_rounds` | `false` | Re-run a round AUTOMATICALLY when it could not decide because **reviewers errored** — provider capacity, a cell timeout — rather than because of anything in the diff. The status card and the standing block say so before it happens, naming the wait. Once per PR (the existing auto-retry ceiling), and `max_rounds` still applies. A round that failed for a structural reason, or that found something above the threshold, is never re-run: the next round would hit the same wall. Needs a token that can relabel — the `bot_app_id` App token or `APPROVER_TOKEN`, not `GITHUB_TOKEN`, whose label edits fire no run. Independent of `rereview_command`: the retry posts no comment and is not authorized by one. No effect without `approve_max_severity`. See [below](#retrying-a-round-the-panel-broke). |
@@ -146,6 +149,7 @@ pull-requests: write   # posting the consolidated review (and, at the round cap,
 | `auto_rereview_delay_minutes` | `10` | The debounce before `auto_rereview_after_dismissal` relabels, in minutes. A newer push during the wait means no relabel; that push's own dismissal schedules its own wait. The wait happens on a runner, inside the push's run, so a later event in the same concurrency slot cancels it: a `pull_request`/`pull_request_target` event schedules a new one, but a `pull_request_review_thread` run (resolving a thread during the wait) does not, and the card's fallback (re-run by hand) applies. Clamped to `30`; anything unparsable waits not at all. |
 | `approve_only_on_push` | `false` | Re-run only the **axes** on a push after a round whose panel passed. On `synchronize`/`reopened`, when the approver's [status card](cursor-approve.md#a-push-re-checked-by-the-axes-alone) shows the last round got past its panel (its axes ran, whatever they said), the reusable runs **no panel** and sets `approve_gate` to `pass`, so the caller's existing cursor-approve jobs judge the pushed head. After `auto_rereview_delay_minutes` (a burst of pushes yields one re-check, on the head still live), and only while the PR is open, not a draft, carries the review label and neither `skip-cursor-review` nor `needs-human-review`, has no approver approval already on that head, no open review thread above `approve_max_severity` (or unbadged), no review label applied since the approver's last decision (a full round in flight), and is under `approve_only_max_runs`. No consolidated review is posted, so it never counts toward `max_rounds`. Needs `max_rounds` > 0 (an uncapped round's card names no round to count re-checks under) and never follows the **last** round of `max_rounds`, which is a human's. A panel round that does not pass leaves the lane: the next push needs a full round, as before — and so, for good, does a status card anyone but the approver identity ever edited (read from the comment's edit history: anyone with write access can edit it). When it re-checks a push, `auto_rereview_after_dismissal` does not relabel for it. Relabelling still runs a full round. Needs `APPROVER_TOKEN`, `approve_max_severity` and a `pull_request_target` caller; no effect under `run_without_label`. With `auto_rereview_after_dismissal` on too, a push on a round whose **panel** blocked (cursor-review's own decide requested changes — not an untrusted or capped round) starts a **full** round by itself through the same debounced relabel, once per head, under the same conditions and `max_rounds`. |
 | `approve_only_max_runs` | `10` | Cap on `approve_only_on_push` re-checks per panel round, counted on the status card; a new panel round resets it. At the cap a push is left to a relabel (or `auto_rereview_after_dismissal`). Clamped to `50`, the heads the card's record keeps; unparsable re-checks nothing. |
+| `approve_only_paths` | `''` | Opt-in, with `approve_only_on_push`: newline- or space-separated globs that bound an axes-only re-check to pushes that change nothing but these paths. Empty keeps today's behaviour — every eligible push re-checks on the axes alone. When non-empty, the `approve-only` job compares the commit the last panel round reviewed (its round sentinel, read only from reviews the panel's own posting identity left — not the status card's "Reviewed commit", which each axes-only re-check moves forward) to the new head and re-checks **only** when the head is strictly ahead of it (no force-push, no divergence) **and** every file changed since it — a rename's old and new path both — matches a glob **and** the PR's base branch is still the one that round reviewed against (the round records its base ref too). A head-to-head compare never sees the base, so a retarget since the round — base A to base B — could otherwise let a docs-only compare approve a diff against B that no panel read; a retarget, or a round from before the base was recorded, takes the full-round path. So does the base branch rewritten under the same name — the merge base the round recorded is no longer an ancestor of the live base tip, e.g. a stacked PR's lower branch rebased or force-pushed — while the base branch merely fast-forwarding on the **same** ref does not. Any non-matching file, a diverged or force-pushed head, a push that changed too many files to scope (≥ 300), or an unreadable compare or file list means no axes-only re-check, never an unscoped axes pass: the push takes the full-round path, which `auto_rereview_after_dismissal` starts by itself only for a card whose approval went stale — on a round the axes did not approve, relabel for the full round. Glob syntax is `carry_forward_regenerated_globs`' (`*`/`?` stop at a `/`, `**/` spans directories, `**` spans anything). The job summary names the changed-file count and the first path out of scope. Keep the globs to inert content: a broad `**/*.md` also matches agent instruction files (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/`), and `docs/**` matches build inputs such as `docs/conf.py`. For a docs-drift lane, use `docs/**/*.md`. No effect without `approve_only_on_push`. |
 | `carry_forward_unchanged_diff` | `false` | Opt-in, for stacked PRs: when a push or a retarget would dismiss the approver's approval but the PR's **own** changes are identical to the ones a round reviewed (a rebase or re-merge onto a moved base, e.g. a lower PR of the stack changed or landed), re-approve the live head, then dismiss the old approval; the card keeps its approval and no round is scheduled. Identical is the compare API's diff from the merge base the approval recorded to the reviewed commit against the diff from the live base to the live head, file by file, context lines and hunk headings included, hunk line numbers ignored. Anything it cannot vouch for dismisses as before, and an approval that records no merge base (every one an earlier version posted, too) never carries. Only under `pull_request_target`, and only with `approve_max_severity` set and `bot_app_id` posting the rounds (with `defer_approval`, pass cursor-approve that App's `poster_login` too). See [Auto-approve](#auto-approve) for every condition and the [trust model](#trust-model) for what it trusts. |
 | `carry_forward_regenerated_globs` | `''` | Opt-in, with `carry_forward_unchanged_diff`: newline- or space-separated globs naming checked-in generated files allowed to differ from what a round reviewed, when the push is nothing but merges from the base. Empty changes nothing. **Their content is not re-reviewed, so a glob must only name files a required CI check regenerates and verifies from code.** See [Auto-approve](#auto-approve) for the conditions and the glob syntax. |
 | `max_rounds` | `5` | Cap on review rounds per PR (`0` → no cap). At or over it, no panel runs: the PR is labelled `needs-human-review`, one comment lists the latest round's open findings above the threshold, and the `approve_gate` output is `capped`. A round whose own decision found the PR head had moved (a newer push superseded it) does not count, at most once per reviewed commit and at most `max_rounds` times. Removing the label resets the count. See [round cap](#round-cap-and-the-approve_gate-output). |
@@ -940,7 +944,10 @@ After `Post review` lands, `auto-approve.py decide` submits one of:
   posts one **standing REQUEST_CHANGES** carrying the reasons verbatim and the
   next step (re-run the round by removing and re-adding the `review_label`
   label — `cursor-review` by default — or — when the cause would recur, e.g. the findings did not land as
-  threads or the reviewed diff is empty — a human is needed). Without it, a PR
+  threads or the reviewed diff is empty — a human is needed; when the panel cells
+  failed on a Cursor usage limit, billing error or auth failure, it names that
+  cause and says to re-run after the reset, or once billing or the API key is
+  fixed). Without it, a PR
   whose threads all get resolved would look done although nothing approved it.
   The next no-decision round replaces it (it never stacks); the next round that
   approves — or, under `defer_approval`, that passes, and cursor-approve's
@@ -999,7 +1006,8 @@ same gate feeds `defer_approval`, so cursor-approve's axes see it too.
 conversation resolved would otherwise hold an approval hostage to the Low / Nit
 threads it approved over. So after an APPROVE is posted **and** the post-write
 re-read confirms the head and base did not move (and no `needs-human-review`
-label landed), the approver identity resolves a thread when all of these hold:
+label landed), the resolving identity — the `bot_app_id` App when one is
+configured, else the approver — resolves a thread when all of these hold:
 
 1. it is unresolved;
 2. its first comment was posted by the identity that posts the findings — the
@@ -1014,18 +1022,44 @@ Each thread is re-read just before it is touched (a reply that landed since the
 snapshot leaves it for a person), then resolved with `resolveReviewThread`, then
 given a reply — ``Resolved by auto-approve: Low finding, at or below the `low`
 threshold, on commit abc1234.`` (hidden marker `<!-- cursor-review-auto-resolve -->`).
-Resolve comes first so a failed resolve leaves no approver reply behind to make
-the thread look human-touched on every later round.
+Resolve comes first so a failed resolve leaves no reply behind to make the
+thread look human-touched on every later round.
 If **any** live thread is above the threshold or unbadged, nothing is resolved,
 not even the eligible ones; a REQUEST_CHANGES or "nothing" round resolves nothing.
 A failure on one thread is logged and skipped: it never undoes the approval. A
 round resolves at most 30 threads and stops after 3 failures in a row (a missing
 permission or a rate limit); the rest wait for the next approving round. The step
 summary logs the resolved / skipped-human / skipped-unbadged /
-skipped-above-threshold / failed / deferred counts. Resolving a thread needs the
-approver to have **write access** to the repo (e.g. `APPROVER_TOKEN` from a
-member of a team with write); without it the approval still lands and each
-resolve logs a warning. Withdrawing an approval later does not unresolve anything.
+skipped-above-threshold / failed / deferred counts. Resolving a thread needs
+**write access** to the repo. This workflow's approve-time sweep (in `Auto-approve
+decision`) and `resolve_below_threshold_on_post` resolve (and reply) as the
+`bot_app_id` App first — it posted the threads — then `APPROVER_TOKEN`, then
+`GITHUB_TOKEN`; the approval itself is still posted as `APPROVER_TOKEN`. The App
+comes first because an approver PAT can approve yet be refused
+`resolveReviewThread` ("Resource not accessible by personal access token").
+Under `defer_approval`, this workflow's decide resolves nothing and the sweep is
+[cursor-approve](cursor-approve.md)'s, which has no App token and still resolves
+as `APPROVER_TOKEN` — pair it with `resolve_below_threshold_on_post` if that
+token cannot resolve. A thread that carries an earlier auto-resolve reply and was
+unresolved since is left for a person. Without write access the approval still
+lands and each resolve logs a warning. Withdrawing an approval later does not unresolve anything.
+
+**Resolving them as soon as they are posted (`resolve_below_threshold_on_post`).**
+The rule above leaves a Low / Nit open on any round that does not approve — a
+round with one Medium and three Lows leaves all four for the author (or an
+agent) to answer, and a reply in a Low then stops the later approval from ever
+resolving it. With `resolve_below_threshold_on_post: true` the **Resolve
+below-threshold threads** step runs after every posted round (after `Auto-approve
+decision`, whatever it decided, including `defer_approval` rounds) and resolves
+the eligible threads right away, replying ``Not actioning: Low finding, at or
+below this repo's `medium` blocking threshold …`` with the same
+`<!-- cursor-review-auto-resolve -->` marker, so the ledger treats it exactly
+like the approve-time reply. Rules 1–4 above still apply per thread, and a
+thread a delta round marked non-gating is still left open; what is dropped is
+only the all-or-nothing condition and the wait for an APPROVE. Nothing is
+resolved while the PR carries `needs-human-review` or `skip-cursor-review`, or
+when its labels cannot be read. The finding is still posted, so anyone who wants
+it actioned can unresolve it or reply. Same write-access requirement, same caps.
 
 **On the blocking caller, give thread events their own concurrency slot.** A
 resolve made with `APPROVER_TOKEN` or the bot App's token (not `GITHUB_TOKEN`)
