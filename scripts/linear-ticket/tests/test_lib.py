@@ -17,6 +17,11 @@ import lib  # noqa: E402
 
 
 class ExtractCandidates(unittest.TestCase):
+    def test_skips_decision_record_numbers(self):
+        self.assertEqual(
+            lib.extract_candidates("ADR-0008 covers BE-12, adr-9"), ["BE-12"]
+        )
+
     def test_uppercases(self):
         self.assertEqual(lib.extract_candidates("fixes be-1234 please"), ["BE-1234"])
 
