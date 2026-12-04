@@ -261,7 +261,9 @@ jobs:
   pr-size:
     name: Cap PR size (LoC)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The history fetch alone can exceed 5 minutes on a large monorepo caller
+    # (#481), which cancels the job before any size is computed.
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
