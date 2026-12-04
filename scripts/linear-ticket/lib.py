@@ -45,6 +45,8 @@ _CANDIDATE_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+")
 _TEAM_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]*$")
 
 MAX_CANDIDATES = 20
+# Prefixes shaped like a ticket key that name something else (decision records).
+_NON_TICKET_PREFIXES = ("ADR-",)
 _CLOSED_STATE_TYPES = frozenset({"completed", "canceled"})
 
 
@@ -57,7 +59,10 @@ def extract_candidates(text: str) -> list[str]:
     """
     seen: dict[str, None] = {}
     for match in _CANDIDATE_RE.findall(text or ""):
-        seen.setdefault(match.upper(), None)
+        candidate = match.upper()
+        if candidate.startswith(_NON_TICKET_PREFIXES):
+            continue
+        seen.setdefault(candidate, None)
         if len(seen) >= MAX_CANDIDATES:
             break
     return list(seen)
