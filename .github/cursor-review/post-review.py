@@ -420,12 +420,14 @@ def _gh_post_review_once(repo: str, pr_number: str, payload: str) -> subprocess.
 # round's only artifact was two red checks and nothing on the PR. `gh` itself does not
 # retry a POST (its own backoff only covers idempotent GETs), so this has to.
 POST_REVIEW_MAX_ATTEMPTS = 3
-# Small and bounded on purpose: three attempts plus the existing confirm_landed reads
-# between them must still fit well inside the job's own `timeout-minutes: 10`,
-# alongside the throttle path's own up-to-90s waits documented at the `post-review`
-# job. Not exponential — a 5xx is GitHub's infrastructure, not a rate limit, so there
+# Not exponential — a 5xx is GitHub's infrastructure, not a rate limit, so there
 # is no declared window to respect, only "try again shortly."
 POST_REVIEW_RETRY_DELAYS_SECONDS = (5, 15)
+# The attempt count alone does not bound TIME: a hung `gh` costs a full POST timeout
+# plus a landed read per attempt, and the inline path calls this function twice, which
+# overruns the job's `timeout-minutes: 10` and kills it before `write_step_summary`.
+# So no new retry starts once one call has spent this long. Fast 502s never reach it.
+POST_REVIEW_RETRY_BUDGET_SECONDS = 90
 
 
 def _is_retryable_delivery_failure(result: subprocess.CompletedProcess) -> bool:
@@ -470,12 +472,14 @@ def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.Comple
     the caller on the first attempt and takes its existing backoff-then-read path
     unchanged.
     """
+    started = time.monotonic()
     result = _gh_post_review_once(repo, pr_number, payload)
     attempt = 1
     while (
         result.returncode != 0
         and _is_retryable_delivery_failure(result)
         and attempt < POST_REVIEW_MAX_ATTEMPTS
+        and time.monotonic() - started < POST_REVIEW_RETRY_BUDGET_SECONDS
     ):
         try:
             request = json.loads(payload)
@@ -505,7 +509,7 @@ def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.Comple
         time.sleep(delay)
         attempt += 1
         result = _gh_post_review_once(repo, pr_number, payload)
-    if result.returncode != 0 and attempt >= POST_REVIEW_MAX_ATTEMPTS:
+    if result.returncode != 0 and attempt > 1:
         print(
             f"Review: delivery failed after {attempt} attempts, last status "
             f"{gh_http_status(result)} ({gh_error_line(result)}).",

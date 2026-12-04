@@ -3122,6 +3122,29 @@ class PostReviewRetryTest(unittest.TestCase):
             [mock.call(s) for s in PR.POST_REVIEW_RETRY_DELAYS_SECONDS],
         )
 
+    def test_slow_failures_stop_retrying_once_the_time_budget_is_spent(self):
+        post_calls, list_calls = [], []
+        fake_run = self._fake_run(
+            post_results=[(1, "", "gh api timed out")],
+            list_result=(0, "[[]]", ""),
+            post_calls=post_calls,
+            list_calls=list_calls,
+        )
+        clock = [0.0]
+
+        def slow_run(argv, **kwargs):
+            clock[0] += 60
+            return fake_run(argv, **kwargs)
+
+        with mock.patch.object(PR.subprocess, "run", side_effect=slow_run), \
+                mock.patch.object(PR.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(PR.time, "sleep"):
+            result = PR.gh_post_review(
+                "o/r", "1", json.dumps({"commit_id": "deadbee", "body": "b"})
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(post_calls), 2, "no third attempt past the budget")
+
     def test_a_4xx_is_never_retried(self):
         """A 422 is GitHub validating and refusing before writing anything — the
         exact case AGENTS.md rule 9 means by 'do not swallow a genuine 4xx': it
