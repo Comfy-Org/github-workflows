@@ -3143,6 +3143,28 @@ class PostReviewRetryTest(unittest.TestCase):
                 "o/r", "1", json.dumps({"commit_id": "deadbee", "body": "b"})
             )
         self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(
+            len(post_calls), 1, "the slow read spent the budget — no retry starts"
+        )
+
+    def test_fast_failures_still_retry_inside_the_time_budget(self):
+        post_calls, list_calls = [], []
+        fake_run = self._fake_run(
+            post_results=[(1, "", "gh api timed out")],
+            list_result=(0, "[[]]", ""),
+            post_calls=post_calls,
+            list_calls=list_calls,
+        )
+        clock = [0.0]
+
+        def slow_run(argv, **kwargs):
+            clock[0] += 30
+            return fake_run(argv, **kwargs)
+
+        with mock.patch.object(PR.subprocess, "run", side_effect=slow_run), \
+                mock.patch.object(PR.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(PR.time, "sleep"):
+            PR.gh_post_review("o/r", "1", json.dumps({"commit_id": "deadbee", "body": "b"}))
         self.assertEqual(len(post_calls), 2, "no third attempt past the budget")
 
     def test_a_4xx_is_never_retried(self):
@@ -3190,11 +3212,8 @@ class PostReviewRetryTest(unittest.TestCase):
 
     def test_a_retry_that_finds_the_write_already_landed_does_not_resend(self):
         """A 502 can be raised on a write GitHub's API committed before the
-        response failed. Resending in that case would duplicate the review, so a
-        confirmed-landed read between attempts must stop the retry — the caller's
-        own post_may_have_landed/confirm_landed call resolves the (still-failed)
-        result this returns into a delivered review, exactly as it already does
-        for a throttled 403 that turns out to have landed."""
+        response failed. A confirmed-landed read between attempts must stop the
+        retry and report success, so no later read can turn it into a loss."""
         post_calls, list_calls = [], []
         landed_review = json.dumps([[{
             "state": "COMMENTED",
@@ -3215,7 +3234,7 @@ class PostReviewRetryTest(unittest.TestCase):
         with mock.patch.object(PR.subprocess, "run", side_effect=fake_run), \
                 mock.patch.object(PR.time, "sleep") as sleep_mock:
             result = PR.gh_post_review("o/r", "1", payload)
-        self.assertEqual(result.returncode, 1, "the failed attempt, unchanged — caller resolves it")
+        self.assertEqual(result.returncode, 0, "confirmed on the PR — delivered")
         self.assertEqual(len(post_calls), 1, "confirmed landed — never resent")
         self.assertEqual(len(list_calls), 1)
         sleep_mock.assert_not_called()

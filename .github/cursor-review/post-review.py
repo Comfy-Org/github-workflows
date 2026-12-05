@@ -493,14 +493,24 @@ def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.Comple
             request.get("body") or "",
         )
         if landed is True:
-            # Already on the PR under this exact body and commit SHA — stop here
-            # rather than resend. The caller's own post_may_have_landed/confirm_landed
-            # call will reach the same conclusion from this same `result` and report
-            # it as delivered; retrying would only risk a duplicate.
-            break
+            # Already on the PR under this exact body and commit SHA. Report success
+            # here: leaving it to the caller costs a second read, and if that read
+            # failed a confirmed delivery would be reported lost.
+            print(
+                "Review: the POST errored but this exact review is on the PR — "
+                "treating it as delivered.",
+                file=sys.stderr,
+            )
+            return subprocess.CompletedProcess(
+                args=result.args, returncode=0, stdout=result.stdout, stderr=result.stderr
+            )
         delay = POST_REVIEW_RETRY_DELAYS_SECONDS[
             min(attempt - 1, len(POST_REVIEW_RETRY_DELAYS_SECONDS) - 1)
         ]
+        # The read above can itself be slow, so ask again whether the next POST
+        # would still start inside the budget.
+        if time.monotonic() - started + delay >= POST_REVIEW_RETRY_BUDGET_SECONDS:
+            break
         print(
             f"Review: POST failed on attempt {attempt}/{POST_REVIEW_MAX_ATTEMPTS} "
             f"({gh_error_line(result)}) — retrying in {delay}s.",
