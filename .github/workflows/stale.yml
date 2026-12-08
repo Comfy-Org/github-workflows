@@ -9,10 +9,12 @@ name: Stale PRs (reusable)
 #   • Anything carrying `opt_out_label` (default `keep-open`) is NEVER marked or
 #     closed — it is appended to BOTH exempt lists, so a caller overriding
 #     exempt_pr_labels / exempt_issue_labels cannot drop it by accident
-#   • Issues are left untouched unless the caller sets days_before_issue_*
-#     (both default -1). Both must stay -1 to leave issues alone: -1 on the
-#     stale threshold only stops NEW marking, and an issue already labelled
-#     stale still closes if days_before_issue_close is 0 or more
+#   • Issues are never marked or closed unless the caller sets
+#     days_before_issue_* (both default -1). Both must stay -1 to disable
+#     automatic marking AND closing: -1 on the stale threshold only stops NEW
+#     marking, and an issue already labelled stale still closes if
+#     days_before_issue_close is 0 or more. Activity on an issue that already
+#     carries the stale label still removes that label either way
 #
 # Every new input defaults to the behaviour this workflow had before it was an
 # input (drafts exempt, all milestones exempt, 30 ops/run),
@@ -131,7 +133,8 @@ on:
           Days of issue inactivity before it's marked stale. -1 (default)
           disables automatic stale marking only: an issue that already carries
           the stale label still closes per days_before_issue_close. Leave both
-          at -1 to leave issues untouched.
+          at -1 to disable automatic marking and closing; activity on an issue
+          that already carries the stale label still removes the label.
         type: number
         required: false
         default: -1
@@ -336,14 +339,21 @@ jobs:
           # (see fmt() above) so no single line is ambiguous on its own either.
           TEXT=":hourglass_flowing_sand: *Stale PR bot — ${REPO}*"
           if [ -n "$WARN_LINES" ]; then
-            # actions/stale closes when the close window is 0 or more days; only
-            # a negative value (-1) disables closing.
+            # actions/stale parses the close windows with parseInt (1.5 -> 1,
+            # -0.5 -> 0) and closes when the result is 0 or more; only a
+            # negative value (-1) disables closing. Truncate the same way so a
+            # fractional window is not reported as disabled.
+            DAYS_TO_CLOSE="${DAYS_TO_CLOSE%%.*}"
+            ISSUE_DAYS_TO_CLOSE="${ISSUE_DAYS_TO_CLOSE%%.*}"
             close_phrase() {
               if [ "$1" -gt 0 ] 2>/dev/null; then echo "auto-closes in $1 days without activity"
               elif [ "$1" -eq 0 ] 2>/dev/null; then echo "closed in the same run (0-day close window)"
               else echo "auto-close disabled"; fi
             }
-            if [ "${ISSUE_DAYS_TO_STALE}" -ge 0 ] 2>/dev/null; then
+            # The stale thresholds are parseFloat'd and enable marking at >= 0,
+            # so 0.5 is on. A non-negative decimal never starts with '-', which
+            # makes this a fractional-safe ">= 0" (-1 stays on the PR-only path).
+            if [[ "${ISSUE_DAYS_TO_STALE}" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]]; then
               # Issues are swept too: their close window is a separate input,
               # so name both rather than promise the PR window for an issue.
               STALE_HEADER="*Marked stale* — PRs: $(close_phrase "$DAYS_TO_CLOSE"); issues: $(close_phrase "$ISSUE_DAYS_TO_CLOSE"):"

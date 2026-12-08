@@ -13,10 +13,12 @@ The digest names the source repo in the header **and on every PR line**
 (`your-org/your-repo#123`), so batches from different repos posted to the same
 channel stay unambiguous line by line.
 
-Issues are untouched while `days_before_issue_stale` and
+Issues are never marked or closed while `days_before_issue_stale` and
 `days_before_issue_close` are both `-1` (the default). Keep both at `-1` to
-leave issues alone: `-1` on the stale threshold only stops new marking, so an
-issue already labelled stale still closes if the close threshold is `0` or more.
+disable automatic marking and closing: `-1` on the stale threshold only stops
+new marking, so an issue already labelled stale still closes if the close
+threshold is `0` or more. Activity on an issue that already carries the stale
+label still removes that label either way.
 
 Anything labelled `keep-open` (the `opt_out_label` input) is never marked stale
 and never closed. See [How to opt out](#how-to-opt-out).
@@ -152,7 +154,7 @@ caller that grants only the two scopes above.
 | `exempt_milestones` | `''` | Comma-separated milestone titles to skip (when `exempt_all_milestones: false`). |
 | `exempt_assignees` | `''` | Comma-separated logins; anything assigned to one is skipped. |
 | `operations_per_run` | `30` | API-operation cap per run; the rest waits for the next run. |
-| `days_before_issue_stale` | `-1` | `-1` stops new stale marking only. An issue already labelled stale still closes per `days_before_issue_close`; set both to `-1` to leave issues untouched. |
+| `days_before_issue_stale` | `-1` | `-1` stops new stale marking only. An issue already labelled stale still closes per `days_before_issue_close`; set both to `-1` to disable automatic marking and closing (activity still removes an existing stale label). |
 | `days_before_issue_close` | `-1` | `-1` never closes issues; `0` closes an issue in the same run that marks it stale. |
 | `stale_issue_label` | `stale` | Label applied to a stale issue. |
 | `exempt_issue_labels` | `pinned,security` | Like `exempt_pr_labels`, for issues. `opt_out_label` is always added. |
