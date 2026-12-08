@@ -10,10 +10,12 @@ name: Stale PRs (reusable)
 #     closed — it is appended to BOTH exempt lists, so a caller overriding
 #     exempt_pr_labels / exempt_issue_labels cannot drop it by accident
 #   • Issues are left untouched unless the caller sets days_before_issue_*
-#     (both default -1 = disabled)
+#     (both default -1). Both must stay -1 to leave issues alone: -1 on the
+#     stale threshold only stops NEW marking, and an issue already labelled
+#     stale still closes if days_before_issue_close is 0 or more
 #
 # Every new input defaults to the behaviour this workflow had before it was an
-# input (drafts exempt, all milestones exempt, 30 ops/run, no branch deletion),
+# input (drafts exempt, all milestones exempt, 30 ops/run),
 # so an existing caller sees no change. The ONE addition is the opt-out label:
 # a PR labelled `keep-open` is now skipped where it was swept before.
 #
@@ -124,24 +126,20 @@ on:
         type: number
         required: false
         default: 30
-      delete_branch:
-        description: >-
-          Delete the head branch when a stale PR is closed. Same-repo branches
-          only; fork branches are never touched.
-        type: boolean
-        required: false
-        default: false
       days_before_issue_stale:
         description: >-
           Days of issue inactivity before it's marked stale. -1 (default)
-          disables the issue sweep.
+          disables automatic stale marking only: an issue that already carries
+          the stale label still closes per days_before_issue_close. Leave both
+          at -1 to leave issues untouched.
         type: number
         required: false
         default: -1
       days_before_issue_close:
         description: >-
           Days after being marked stale before the issue is closed. -1
-          (default) never closes issues.
+          (default) never closes issues; 0 closes an issue in the same run that
+          marks it stale.
         type: number
         required: false
         default: -1
@@ -162,9 +160,8 @@ on:
         type: string
         required: false
         default: >
-          This issue has been automatically marked **stale** due to inactivity
-          and will be closed if there's no further activity. Leave a comment to
-          keep it open.
+          This issue has been automatically marked **stale** due to inactivity.
+          Leave a comment if it's still relevant.
       close_issue_message:
         description: Comment posted when a stale issue is closed.
         type: string
@@ -253,7 +250,9 @@ jobs:
         uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-          days-before-issue-stale: ${{ inputs.days_before_issue_stale }} # -1 = issues disabled
+          days-before-issue-stale: ${{ inputs.days_before_issue_stale }} # -1 = no new issue marking
+          # Issue closing is separate: -1 here does not stop an already-stale
+          # issue closing when days-before-issue-close is 0 or more.
           days-before-issue-close: ${{ inputs.days_before_issue_close }}
           days-before-pr-stale: ${{ inputs.days_before_pr_stale }}
           days-before-pr-close: ${{ inputs.days_before_pr_close }}
@@ -268,7 +267,10 @@ jobs:
           remove-stale-when-updated: true
           operations-per-run: ${{ inputs.operations_per_run }}
           ascending: true
-          delete-branch: ${{ inputs.delete_branch }}
+          # Not an input: deleting a branch needs contents: write, which this
+          # workflow's token does not get (and requesting it would fail every
+          # caller that grants only the two scopes above).
+          delete-branch: false
           stale-pr-message: ${{ inputs.stale_pr_message }}
           close-pr-message: ${{ inputs.close_pr_message }}
           stale-issue-message: ${{ inputs.stale_issue_message }}
@@ -334,18 +336,19 @@ jobs:
           # (see fmt() above) so no single line is ambiguous on its own either.
           TEXT=":hourglass_flowing_sand: *Stale PR bot — ${REPO}*"
           if [ -n "$WARN_LINES" ]; then
-            # actions/stale treats days-before-pr-close <= 0 as "never close", so
-            # only promise a deadline when the close window is a positive count.
+            # actions/stale closes when the close window is 0 or more days; only
+            # a negative value (-1) disables closing.
             close_phrase() {
               if [ "$1" -gt 0 ] 2>/dev/null; then echo "auto-closes in $1 days without activity"
+              elif [ "$1" -eq 0 ] 2>/dev/null; then echo "closed in the same run (0-day close window)"
               else echo "auto-close disabled"; fi
             }
             if [ "${ISSUE_DAYS_TO_STALE}" -ge 0 ] 2>/dev/null; then
               # Issues are swept too: their close window is a separate input,
               # so name both rather than promise the PR window for an issue.
               STALE_HEADER="*Marked stale* — PRs: $(close_phrase "$DAYS_TO_CLOSE"); issues: $(close_phrase "$ISSUE_DAYS_TO_CLOSE"):"
-            elif [ "${DAYS_TO_CLOSE}" -gt 0 ] 2>/dev/null; then
-              STALE_HEADER="*Marked stale* — auto-closes in ${DAYS_TO_CLOSE} days without activity:"
+            elif [ "${DAYS_TO_CLOSE}" -ge 0 ] 2>/dev/null; then
+              STALE_HEADER="*Marked stale* — $(close_phrase "$DAYS_TO_CLOSE"):"
             else
               STALE_HEADER="*Marked stale* (auto-close disabled):"
             fi

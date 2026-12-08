@@ -13,7 +13,10 @@ The digest names the source repo in the header **and on every PR line**
 (`your-org/your-repo#123`), so batches from different repos posted to the same
 channel stay unambiguous line by line.
 
-Issues are untouched unless you set `days_before_issue_stale` (default `-1`).
+Issues are untouched while `days_before_issue_stale` and
+`days_before_issue_close` are both `-1` (the default). Keep both at `-1` to
+leave issues alone: `-1` on the stale threshold only stops new marking, so an
+issue already labelled stale still closes if the close threshold is `0` or more.
 
 Anything labelled `keep-open` (the `opt_out_label` input) is never marked stale
 and never closed. See [How to opt out](#how-to-opt-out).
@@ -28,7 +31,7 @@ flowchart TD
   D --> E{Activity before<br/>days_before_*_close?}
   E -- yes --> F[stale label removed, clock resets] --> A
   E -- "opt-out label added" --> S
-  E -- no --> G[Closed + comment<br/>branch deleted if delete_branch]
+  E -- no --> G[Closed + comment]
 ```
 
 ## Prerequisites
@@ -129,6 +132,11 @@ issues: write
 
 `issues: write` is required by `actions/stale` itself even on a PR-only run.
 
+The workflow never deletes the head branch of a closed PR. That needs
+`contents: write`, which this workflow does not request: a reusable workflow
+cannot ask for more than its caller grants, so requesting it would fail every
+caller that grants only the two scopes above.
+
 ## Inputs
 
 | Input | Default | Notes |
@@ -144,9 +152,8 @@ issues: write
 | `exempt_milestones` | `''` | Comma-separated milestone titles to skip (when `exempt_all_milestones: false`). |
 | `exempt_assignees` | `''` | Comma-separated logins; anything assigned to one is skipped. |
 | `operations_per_run` | `30` | API-operation cap per run; the rest waits for the next run. |
-| `delete_branch` | `false` | Delete the head branch of a PR closed as stale (same-repo branches only). |
-| `days_before_issue_stale` | `-1` | `-1` disables the issue sweep. |
-| `days_before_issue_close` | `-1` | `-1` never closes issues. |
+| `days_before_issue_stale` | `-1` | `-1` stops new stale marking only. An issue already labelled stale still closes per `days_before_issue_close`; set both to `-1` to leave issues untouched. |
+| `days_before_issue_close` | `-1` | `-1` never closes issues; `0` closes an issue in the same run that marks it stale. |
 | `stale_issue_label` | `stale` | Label applied to a stale issue. |
 | `exempt_issue_labels` | `pinned,security` | Like `exempt_pr_labels`, for issues. `opt_out_label` is always added. |
 | `stale_pr_message` | *(see workflow)* | Comment posted when labeling. |
