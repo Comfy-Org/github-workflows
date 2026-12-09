@@ -7212,8 +7212,8 @@ jobs:
     # after the run was cancelled (as `always()` made this one do) is not
     # itself cancelled. So every cancelled run fell through to the guard
     # below and went red with "gate: cancelled, round cap: cancelled, …" —
-    # every `Panel integrity` failure on the cloud and comfy-infra callers in
-    # the BE-28739 sample.
+    # every `Panel integrity` failure across the callers in the BE-28739
+    # sample.
     #
     # A decision job that hit its own `timeout-minutes` (or lost its runner)
     # reports a `cancelled` RESULT on a run that is NOT cancelled, so
