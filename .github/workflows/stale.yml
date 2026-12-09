@@ -1,12 +1,25 @@
 name: Stale PRs (reusable)
 
-# Reusable stale-PR sweeper. Keeps a repo's PR queue tidy and posts a Slack
+# Reusable stale-PR (and, opt-in, stale-issue) sweeper. Keeps a repo's PR queue tidy and posts a Slack
 # digest of what it touched, so the same logic isn't copy-pasted (and left to
 # drift) across repos. Powered by https://github.com/actions/stale
 #   • PR inactive `days_before_pr_stale` days → labeled `stale` + reminder comment
 #   • Still inactive `days_before_pr_close` days later → closed
 #   • Any new commit/comment removes `stale` and resets the clock
-#   • Issues are left untouched (days-before-issue-* = -1)
+#   • Anything carrying `opt_out_label` (default `keep-open`) is NEVER marked or
+#     closed — it is appended to BOTH exempt lists, so a caller overriding
+#     exempt_pr_labels / exempt_issue_labels cannot drop it by accident
+#   • Issues are never marked or closed unless the caller sets
+#     days_before_issue_* (both default -1). Both must stay -1 to disable
+#     automatic marking AND closing: -1 on the stale threshold only stops NEW
+#     marking, and an issue already labelled stale still closes if
+#     days_before_issue_close is 0 or more. Activity on an issue that already
+#     carries the stale label still removes that label either way
+#
+# Every new input defaults to the behaviour this workflow had before it was an
+# input (drafts exempt, all milestones exempt, 30 ops/run),
+# so an existing caller sees no change. The ONE addition is the opt-out label:
+# a PR labelled `keep-open` is now skipped where it was swept before.
 #
 # The Slack digest names the source repo (`github.repository`) in the header AND
 # on every individual PR line (`owner/repo#158`), so two repos' batches
@@ -74,6 +87,91 @@ on:
         type: string
         required: false
         default: pinned,security,work-in-progress,wip,dependencies,do-not-merge
+      opt_out_label:
+        description: >-
+          Label that opts a PR or issue out of the sweep entirely: never marked
+          stale, never closed (including one already labelled stale). Always
+          appended to exempt_pr_labels AND exempt_issue_labels, so overriding
+          those lists cannot drop it. Must be non-empty and contain no comma.
+        type: string
+        required: false
+        default: keep-open
+      exempt_draft_pr:
+        description: >-
+          Skip draft PRs. true (the default, unchanged from before this was an
+          input) leaves drafts alone; false sweeps drafts like ready PRs.
+        type: boolean
+        required: false
+        default: true
+      exempt_all_milestones:
+        description: Skip every PR/issue that has any milestone.
+        type: boolean
+        required: false
+        default: true
+      exempt_milestones:
+        description: >-
+          Comma-separated milestone titles to skip. Only meaningful when
+          exempt_all_milestones is false.
+        type: string
+        required: false
+        default: ''
+      exempt_assignees:
+        description: >-
+          Comma-separated logins; a PR/issue assigned to any of them is skipped.
+        type: string
+        required: false
+        default: ''
+      operations_per_run:
+        description: >-
+          Cap on GitHub API operations per run (actions/stale's rate guard).
+          Anything not reached is picked up by the next run.
+        type: number
+        required: false
+        default: 30
+      days_before_issue_stale:
+        description: >-
+          Days of issue inactivity before it's marked stale. -1 (default)
+          disables automatic stale marking only: an issue that already carries
+          the stale label still closes per days_before_issue_close. Leave both
+          at -1 to disable automatic marking and closing; activity on an issue
+          that already carries the stale label still removes the label.
+        type: number
+        required: false
+        default: -1
+      days_before_issue_close:
+        description: >-
+          Days after being marked stale before the issue is closed. -1
+          (default) never closes issues; 0 closes an issue in the same run that
+          marks it stale.
+        type: number
+        required: false
+        default: -1
+      stale_issue_label:
+        description: Label applied to a stale issue.
+        type: string
+        required: false
+        default: stale
+      exempt_issue_labels:
+        description: >-
+          Comma-separated labels that exempt an issue from being marked stale.
+          opt_out_label is appended automatically.
+        type: string
+        required: false
+        default: pinned,security
+      stale_issue_message:
+        description: Comment posted when an issue is marked stale.
+        type: string
+        required: false
+        default: >
+          This issue has been automatically marked **stale** due to inactivity.
+          Leave a comment if it's still relevant.
+      close_issue_message:
+        description: Comment posted when a stale issue is closed.
+        type: string
+        required: false
+        default: >
+          Closing this issue as stale after an extended period of inactivity.
+          Feel free to reopen it if it's still relevant.
       stale_pr_message:
         description: Comment posted when a PR is marked stale.
         type: string
@@ -116,23 +214,70 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # Build the effective exempt lists in a shell step, not an expression: a
+      # format() join leaves a leading ',' when a caller passes an empty list,
+      # and actions/stale's wordsToList() does not drop empty entries.
+      - id: exempt
+        name: Resolve exempt labels (opt-out label always included)
+        env:
+          OPT_OUT_LABEL: ${{ inputs.opt_out_label }}
+          EXEMPT_PR_LABELS: ${{ inputs.exempt_pr_labels }}
+          EXEMPT_ISSUE_LABELS: ${{ inputs.exempt_issue_labels }}
+        run: |
+          set -euo pipefail
+          opt_out="$(printf '%s' "$OPT_OUT_LABEL" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          # Fail closed: the opt-out is a promise to every contributor in the
+          # caller repo, so an empty or comma-split value is a misconfiguration,
+          # not a way to switch the guarantee off.
+          if [ -z "$opt_out" ] || [[ "$opt_out" == *,* ]] || [[ "$opt_out" == *$'\n'* ]]; then
+            echo "::error::opt_out_label must be a single non-empty label name (got '${OPT_OUT_LABEL}')"
+            exit 1
+          fi
+          join() {
+            # Split on commas, trim, drop empties, append the opt-out, dedupe
+            # (first occurrence wins, order kept), re-join with commas.
+            { printf '%s' "$1" | tr ',' '\n'; printf '\n%s\n' "$opt_out"; } \
+              | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+              | awk 'NF && !seen[$0]++' | paste -sd, -
+          }
+          pr="$(join "$EXEMPT_PR_LABELS")"
+          issue="$(join "$EXEMPT_ISSUE_LABELS")"
+          echo "exempt-pr-labels: $pr"
+          echo "exempt-issue-labels: $issue"
+          {
+            echo "pr=$pr"
+            echo "issue=$issue"
+          } >> "$GITHUB_OUTPUT"
+
       - id: stale
         uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-          days-before-issue-stale: -1 # issues disabled
-          days-before-issue-close: -1
+          days-before-issue-stale: ${{ inputs.days_before_issue_stale }} # -1 = no new issue marking
+          # Issue closing is separate: -1 here does not stop an already-stale
+          # issue closing when days-before-issue-close is 0 or more.
+          days-before-issue-close: ${{ inputs.days_before_issue_close }}
           days-before-pr-stale: ${{ inputs.days_before_pr_stale }}
           days-before-pr-close: ${{ inputs.days_before_pr_close }}
           stale-pr-label: ${{ inputs.stale_pr_label }}
-          exempt-pr-labels: ${{ inputs.exempt_pr_labels }}
-          exempt-draft-pr: true
-          exempt-all-milestones: true
+          stale-issue-label: ${{ inputs.stale_issue_label }}
+          exempt-pr-labels: ${{ steps.exempt.outputs.pr }}
+          exempt-issue-labels: ${{ steps.exempt.outputs.issue }}
+          exempt-draft-pr: ${{ inputs.exempt_draft_pr }}
+          exempt-all-milestones: ${{ inputs.exempt_all_milestones }}
+          exempt-milestones: ${{ inputs.exempt_milestones }}
+          exempt-assignees: ${{ inputs.exempt_assignees }}
           remove-stale-when-updated: true
-          operations-per-run: 30
+          operations-per-run: ${{ inputs.operations_per_run }}
           ascending: true
+          # Not an input: deleting a branch needs contents: write, which this
+          # workflow's token does not get (and requesting it would fail every
+          # caller that grants only the two scopes above).
+          delete-branch: false
           stale-pr-message: ${{ inputs.stale_pr_message }}
           close-pr-message: ${{ inputs.close_pr_message }}
+          stale-issue-message: ${{ inputs.stale_issue_message }}
+          close-issue-message: ${{ inputs.close_issue_message }}
           debug-only: ${{ inputs.dry_run || false }}
 
       # Surface what the bot did in Slack, not just in-PR. The header and every
@@ -152,6 +297,8 @@ jobs:
           REPO: ${{ github.repository }}
           SERVER_URL: ${{ github.server_url }}
           DAYS_TO_CLOSE: ${{ inputs.days_before_pr_close }}
+          ISSUE_DAYS_TO_STALE: ${{ inputs.days_before_issue_stale }}
+          ISSUE_DAYS_TO_CLOSE: ${{ inputs.days_before_issue_close }}
           STALED: ${{ steps.stale.outputs.staled-issues-prs }}
           CLOSED: ${{ steps.stale.outputs.closed-issues-prs }}
         run: |
@@ -176,9 +323,13 @@ jobs:
           # <url|label> links. ($REPO is `github.repository`, which GitHub
           # constrains to [A-Za-z0-9._-]+/[A-Za-z0-9._-]+, so it needs no escaping.)
           fmt() {
-            echo "${1:-[]}" | jq -r --arg base "$SERVER_URL/$REPO/pull" --arg repo "$REPO" '
+            # actions/stale serialises the raw issue object: a PR carries a
+            # `pull_request` key, an issue does not. /pull/N stays the link for
+            # PRs (unchanged); issues get /issues/N.
+            echo "${1:-[]}" | jq -r --arg base "$SERVER_URL/$REPO" --arg repo "$REPO" '
               def slack_escape: gsub("&";"&amp;") | gsub("<";"&lt;") | gsub(">";"&gt;");
-              .[]? | "• <\($base)/\(.number)|\($repo)#\(.number)> \((.title // "") | slack_escape)"'
+              .[]? | (if .pull_request then "pull" else "issues" end) as $kind
+              | "• <\($base)/\($kind)/\(.number)|\($repo)#\(.number)> \((.title // "") | slack_escape)"'
           }
           WARN_LINES=$(fmt "$STALED")
           CLOSE_LINES=$(fmt "$CLOSED")
@@ -188,10 +339,26 @@ jobs:
           # (see fmt() above) so no single line is ambiguous on its own either.
           TEXT=":hourglass_flowing_sand: *Stale PR bot — ${REPO}*"
           if [ -n "$WARN_LINES" ]; then
-            # actions/stale treats days-before-pr-close <= 0 as "never close", so
-            # only promise a deadline when the close window is a positive count.
-            if [ "${DAYS_TO_CLOSE}" -gt 0 ] 2>/dev/null; then
-              STALE_HEADER="*Marked stale* — auto-closes in ${DAYS_TO_CLOSE} days without activity:"
+            # actions/stale parses the close windows with parseInt (1.5 -> 1,
+            # -0.5 -> 0) and closes when the result is 0 or more; only a
+            # negative value (-1) disables closing. Truncate the same way so a
+            # fractional window is not reported as disabled.
+            DAYS_TO_CLOSE="${DAYS_TO_CLOSE%%.*}"
+            ISSUE_DAYS_TO_CLOSE="${ISSUE_DAYS_TO_CLOSE%%.*}"
+            close_phrase() {
+              if [ "$1" -gt 0 ] 2>/dev/null; then echo "auto-closes in $1 days without activity"
+              elif [ "$1" -eq 0 ] 2>/dev/null; then echo "closed in the same run (0-day close window)"
+              else echo "auto-close disabled"; fi
+            }
+            # The stale thresholds are parseFloat'd and enable marking at >= 0,
+            # so 0.5 is on. A non-negative decimal never starts with '-', which
+            # makes this a fractional-safe ">= 0" (-1 stays on the PR-only path).
+            if [[ "${ISSUE_DAYS_TO_STALE}" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]]; then
+              # Issues are swept too: their close window is a separate input,
+              # so name both rather than promise the PR window for an issue.
+              STALE_HEADER="*Marked stale* — PRs: $(close_phrase "$DAYS_TO_CLOSE"); issues: $(close_phrase "$ISSUE_DAYS_TO_CLOSE"):"
+            elif [ "${DAYS_TO_CLOSE}" -ge 0 ] 2>/dev/null; then
+              STALE_HEADER="*Marked stale* — $(close_phrase "$DAYS_TO_CLOSE"):"
             else
               STALE_HEADER="*Marked stale* (auto-close disabled):"
             fi
