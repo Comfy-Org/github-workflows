@@ -67,7 +67,10 @@ pending forever.
   out or executed.
 - The PR is resolved from **GitHub-owned** `workflow_run.pull_requests` (same-repo) or the
   commit→PR association (fork), requiring **exactly one open PR**; ambiguous associations are
-  refused.
+  refused. A PR that **already merged or closed** before the validator ran (every associated
+  PR read back as `closed`) is a no-op: the run exits 0 with a notice and publishes no status
+  or comment, so a late run does not turn the default branch red. An associated PR whose state
+  cannot be read still fails closed.
 - The PR's current base branch is read from GitHub and its `protected` property determines
   whether the ticket gate applies. This covers any number of branches protected by classic
   branch protection or rulesets without a caller-maintained branch list. An unreadable
