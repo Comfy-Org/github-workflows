@@ -52,7 +52,6 @@ LEG_STEP = "Fail the leg when the cell did not submit"
 UPLOAD_STEP = "Upload findings artifact"
 PANEL_JOB = "panel-integrity"
 PANEL_CONTEXT = "Panel integrity"
-CANCEL_STEP = "Judge a cancelled run"
 UNDECIDED_STEP = "Fail if the panel decision itself did not complete"
 REPORT_STEP = "Report panel integrity"
 
@@ -366,18 +365,29 @@ class PanelIntegrityJobTest(unittest.TestCase):
                 "evaluate to the empty string, which every cause treats as a pass",
             )
 
-    def test_it_reports_on_cancellation(self):
-        # `always()`, not `!cancelled()`: GitHub counts a SKIPPED required check
-        # as PASSING, and `cancelled()` is true for EVERY workflow cancel — a
-        # manual one has no replacement run, and a same-SHA replacement can
-        # decline to review. A skip there mints a green context over a panel
-        # that never finished, the fail-open the blocking gate documents at its
-        # own `if:`. The supersede case is told apart INSIDE the job by
-        # `Judge a cancelled run`, not by skipping it.
+    def test_it_does_not_judge_a_cancelled_run(self):
+        # `!cancelled()`, not `always()` (BE-28739). Under `always()` the job
+        # started AFTER the run was cancelled, read every decision job as
+        # `cancelled`, and went RED on every PR-concurrency cancel. Under
+        # `!cancelled()` GitHub concludes it `cancelled` — like every other
+        # unstarted job in a cancelled run, not `skipped` — which is grey and
+        # still not a passing required check. A `cancelled` job RESULT on a
+        # live run (`timeout-minutes`) leaves `cancelled()` false, so the job
+        # still runs and the guard still owns that red.
         condition = job_scalar(self.panel, "if")
         self.assertIsNotNone(condition)
-        self.assertIn("always()", condition)
-        self.assertNotIn("cancelled()", condition)
+        self.assertTrue(condition.startswith("${{ !cancelled() && ("), condition)
+        self.assertNotIn("always()", condition)
+
+    def test_no_step_reads_step_level_cancelled(self):
+        # Step-level `cancelled()` reads THIS JOB's cancellation, and a job
+        # that only starts after the run was cancelled is not itself cancelled,
+        # so a step gated on it never runs — which is how `Judge a cancelled
+        # run` sat dead behind every red this check went on a cancelled run.
+        for line in code_lines(self.panel):
+            if line.startswith("      ") and "if:" in line:
+                self.assertNotIn("cancelled()", line.replace("!cancelled()", ""), line)
+        self.assertNotIn("steps.cancel.", self.body)
 
     def test_it_is_gated_exactly_like_consolidate(self):
         # Reporting on a run where the panel was never supposed to happen — no
@@ -387,16 +397,12 @@ class PanelIntegrityJobTest(unittest.TestCase):
         for gate in GATE_CONDITIONS:
             self.assertIn(gate, condition, f"`{PANEL_JOB}` lost gate `{gate}`")
 
-    def test_it_holds_only_pull_requests_read(self):
+    def test_it_holds_no_permissions(self):
         # An ABSENT block is not "no permissions": a workflow_call reusable
         # INHERITS the caller job's, and the documented caller grants
-        # `pull-requests: write`. The one API read (the live PR head, on a
-        # cancelled run) needs `pull-requests: read` and nothing more.
-        self.assertEqual(job_scalar(self.panel, "permissions"), "")
-        self.assertEqual(
-            block_mapping(self.panel, "    permissions:", 6),
-            {"pull-requests": "read"},
-        )
+        # `pull-requests: write`. The job reads job outputs and makes no API
+        # call, so it needs no token at all.
+        self.assertEqual(job_scalar(self.panel, "permissions"), "{}")
 
     def test_it_is_bounded(self):
         self.assertEqual(job_scalar(self.panel, "timeout-minutes"), "5")
@@ -550,11 +556,10 @@ class UndecidedRunFailsClosedTest(unittest.TestCase):
     whether to review the PR at all. `Blocking gate` closes the same hole with
     the same two guards; this suite pins that they stay closed here too.
 
-    A run cancelled after a newer push is the one exception, and it is not a
-    skip: the job still runs, and `Judge a cancelled run` passes it only after
-    reading that the PR's live head moved (`CancelledRunTest`). A cancel with
-    the head unmoved, or a `cancelled` job result on a live run
-    (`timeout-minutes`), stays red.
+    A run that was itself cancelled is the one exception, and it is not a
+    skip: under `!cancelled()` GitHub concludes the job `cancelled`, which is
+    grey but not a passing required check. A `cancelled` job RESULT on a live
+    run (`timeout-minutes`) is not a cancelled run, and stays red.
     """
 
     def setUp(self):
@@ -838,50 +843,58 @@ class RoundCapIsADecisionJobTest(unittest.TestCase):
                 return line.strip()[len("if:"):].strip()
         return None
 
-    def test_a_cancelled_run_still_runs_the_job(self):
-        # Every decision job `cancelled`, whether the RUN was cancelled or a
-        # job timed out on a live one: the job runs either way. A skip here is
-        # a green required check, and `cancelled()` cannot tell a supersede
-        # from a manual cancel.
+    def test_a_cancelled_run_is_not_judged(self):
+        # BE-28739: every decision job `cancelled` because the RUN was
+        # cancelled (a PR-concurrency supersede, a manual cancel). The job
+        # does not run, so GitHub concludes it `cancelled` — grey, not red,
+        # and still not a passing required check — instead of the guard
+        # turning the cancelled results into a failure.
         needs = self.fresh(**{
             job: {"result": "cancelled"}
             for job in ("gate", "round-cap", "diff-size", "preflight", "ledger",
                         "review", "consolidate", "post-review")
         })
-        for cancelled in (True, False):
-            self.assertTrue(evaluate_if(self.condition, needs, workflow_cancelled=cancelled), cancelled)
-        # Not superseded (the head did not move, or this is a live run): the
-        # guard still fires.
-        self.assertTrue(evaluate_if(self.guard_if, needs))
-        self.assertTrue(evaluate_if(self.guard_if, needs, steps={"cancel": {}}))
+        self.assertFalse(evaluate_if(self.condition, needs, workflow_cancelled=True))
 
-    def test_a_superseded_run_stands_down_after_the_head_check(self):
-        # `Judge a cancelled run` set `superseded`: the guard and the report
-        # step both stand down, so the job ends on that step's pass.
+    def test_a_timed_out_decision_job_on_a_live_run_is_red(self):
+        # The same `cancelled` RESULTS without the run being cancelled: a job
+        # hit its own `timeout-minutes` or lost its runner. Nothing replaced
+        # this run, so the job runs and the guard fails closed.
         needs = self.fresh(**{
-            "gate": {"result": "cancelled"},
-            "review": {"result": "cancelled"},
-            "consolidate": {"result": "cancelled"},
+            job: {"result": "cancelled"}
+            for job in ("gate", "round-cap", "diff-size", "preflight", "ledger",
+                        "review", "consolidate", "post-review")
         })
-        superseded = {"cancel": {"superseded": "true"}}
-        self.assertFalse(evaluate_if(self.guard_if, needs, workflow_cancelled=True, steps=superseded))
-        report_if = self.report_if()
-        self.assertIsNotNone(report_if, f"`{REPORT_STEP}` must stand down on a superseded run")
-        self.assertFalse(evaluate_if(report_if, needs, workflow_cancelled=True, steps=superseded))
-        self.assertTrue(evaluate_if(report_if, needs, workflow_cancelled=True, steps={"cancel": {}}))
+        self.assertTrue(evaluate_if(self.condition, needs, workflow_cancelled=False))
+        self.assertTrue(evaluate_if(self.guard_if, needs))
+        for job in ("round-cap", "diff-size", "preflight", "ledger"):
+            needs = self.fresh(**{job: {"result": "cancelled"}})
+            self.assertTrue(evaluate_if(self.condition, needs), job)
+            self.assertTrue(evaluate_if(self.guard_if, needs), job)
 
-    def test_a_cancel_mid_panel_still_runs_the_job(self):
-        # Decision jobs finished and the panel was in flight. `review` /
-        # `consolidate` come back `cancelled`, not `skipped`, so the job runs,
-        # and on an unmoved head the report step owns the red.
+    def test_a_cancel_mid_panel_is_not_judged(self):
+        # Decision jobs finished and the panel was in flight when the run was
+        # cancelled: `review` / `consolidate` come back `cancelled`. Not judged
+        # either — the panel never finished, and the run that replaced it (if
+        # any) reports on its own.
         needs = self.fresh(**{
             "review": {"result": "cancelled"},
             "consolidate": {"result": "cancelled"},
             "post-review": {"result": "skipped"},
         })
-        self.assertTrue(evaluate_if(self.condition, needs, workflow_cancelled=True))
+        self.assertFalse(evaluate_if(self.condition, needs, workflow_cancelled=True))
+
+    def test_a_cancelled_panel_leg_on_a_live_run_is_red(self):
+        # A panel job that timed out on a run nobody cancelled still runs the
+        # job, and the report step owns the red.
+        needs = self.fresh(**{
+            "review": {"result": "cancelled"},
+            "consolidate": {"result": "cancelled"},
+            "post-review": {"result": "skipped"},
+        })
+        self.assertTrue(evaluate_if(self.condition, needs))
         self.assertFalse(evaluate_if(self.guard_if, needs))
-        self.assertTrue(evaluate_if(self.report_if(), needs))
+        self.assertIsNone(self.report_if(), f"`{REPORT_STEP}` must run whenever the guard did not fire")
 
     def test_the_other_deliberate_stops_still_skip(self):
         unlabelled = self.fresh(**{
@@ -1457,93 +1470,6 @@ class RecordTokenUsageTest(unittest.TestCase):
         # A failed record step would turn a cell that submitted `ok` red, and
         # the aggregator would then flag the whole panel as inconsistent.
         self.assertEqual(step_scalar(self.step, "continue-on-error"), "true")
-
-class CancelledRunTest(unittest.TestCase):
-    """`Judge a cancelled run`, EXECUTED against a stub `gh`.
-
-    It is the only thing standing between a cancelled run and a red check, so
-    each way it can pass is pinned by running it: it passes ONLY when the live
-    PR head moved past the SHA this run reviewed. A manual cancel, a same-SHA
-    supersede, an event with no PR head and an unreadable head all stay red —
-    a skip, or a pass, there would be a green required check over a panel that
-    never finished.
-    """
-
-    RUN_HEAD = "a" * 40
-    NEW_HEAD = "b" * 40
-
-    def setUp(self):
-        self.panel = split_jobs(read_workflow())[PANEL_JOB]
-        self.step = step_named(self.panel, CANCEL_STEP)
-        self.assertIsNotNone(self.step, f"`{PANEL_JOB}` lost its `{CANCEL_STEP}` step")
-        self.workdir = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.workdir)
-
-    def test_it_is_first_runs_only_on_cancel_and_gates_the_rest(self):
-        order = step_order(self.panel)
-        self.assertEqual(order[0], CANCEL_STEP)
-        lines = [line.strip() for line in code_lines(self.step)]
-        self.assertIn("if: ${{ cancelled() }}", lines)
-        self.assertIn("id: cancel", lines)
-        self.assertFalse(any("continue-on-error" in line for line in lines))
-        for name in (UNDECIDED_STEP, REPORT_STEP):
-            body = "\n".join(code_lines(step_named(self.panel, name)))
-            self.assertIn("steps.cancel.outputs.superseded != 'true'", body, name)
-
-    def run_cancel(self, live_head, pr_number="7", run_head=RUN_HEAD, gh_fails=False):
-        bindir = os.path.join(self.workdir, "bin")
-        os.makedirs(bindir, exist_ok=True)
-        gh = os.path.join(bindir, "gh")
-        with open(gh, "w", encoding="utf-8") as f:
-            f.write("#!/bin/sh\n")
-            f.write('echo "$@" >> "%s/gh-calls"\n' % self.workdir)
-            f.write("exit 1\n" if gh_fails else "echo '%s'\n" % live_head)
-        os.chmod(gh, 0o755)
-        output = os.path.join(self.workdir, "github-output")
-        open(output, "w", encoding="utf-8").close()
-        context = {
-            "github.token": "t",
-            "github.repository": "o/r",
-            "github.event.pull_request.number": pr_number,
-            "github.event.pull_request.head.sha": run_head,
-        }
-        env = {"PATH": bindir + os.pathsep + os.environ.get("PATH", ""), "GITHUB_OUTPUT": output}
-        for name, value in block_mapping(self.step, "        env:", 10).items():
-            env[name] = render(value, context)
-        done = subprocess.run(
-            [shutil.which("bash"), "-e", "-c", run_block(self.step)],
-            env=env, cwd=self.workdir, capture_output=True, text=True, timeout=60,
-        )
-        with open(output, encoding="utf-8") as f:
-            return done, f.read()
-
-    def test_a_moved_head_passes_and_marks_superseded(self):
-        done, output = self.run_cancel(self.NEW_HEAD)
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("superseded=true", output)
-        with open(os.path.join(self.workdir, "gh-calls"), encoding="utf-8") as f:
-            self.assertIn("repos/o/r/pulls/7", f.read())
-
-    def test_an_unmoved_head_fails(self):
-        # A manual cancel, or a same-SHA supersede: nothing is known to report
-        # on this head, so the check stays red.
-        done, output = self.run_cancel(self.RUN_HEAD)
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("::error::", done.stdout)
-        self.assertNotIn("superseded", output)
-
-    def test_an_unreadable_head_fails(self):
-        for kwargs in ({"gh_fails": True}, {"live_head": ""}):
-            done, output = self.run_cancel(kwargs.pop("live_head", self.NEW_HEAD), **kwargs)
-            self.assertEqual(done.returncode, 1, kwargs)
-            self.assertNotIn("superseded", output)
-
-    def test_no_pull_request_head_fails(self):
-        for kwargs in ({"pr_number": ""}, {"run_head": ""}):
-            done, output = self.run_cancel(self.NEW_HEAD, **kwargs)
-            self.assertEqual(done.returncode, 1, kwargs)
-            self.assertNotIn("superseded", output)
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
