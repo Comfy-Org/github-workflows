@@ -16,6 +16,15 @@ name: Stale PRs (reusable)
 #     days_before_issue_close is 0 or more. Activity on an issue that already
 #     carries the stale label still removes that label either way
 #
+#   • close_mode: age (opt-in) replaces the inactivity rule for PRs: an open PR
+#     older than max_pr_age_days by created_at is closed outright, however
+#     recently it was updated, unless it is exempt (opt-out label, exempt
+#     labels, drafts when exempt_draft_pr, milestones, assignees). This exists
+#     because agent loops keep updating PRs nobody merges, so an updated_at
+#     clock never runs out. actions/stale keys off updated_at, so this mode is
+#     a github-script step; the PR thresholds handed to actions/stale are -1 in
+#     age mode, and the issue sweep is unaffected.
+#
 # Every new input defaults to the behaviour this workflow had before it was an
 # input (drafts exempt, all milestones exempt, 30 ops/run),
 # so an existing caller sees no change. The ONE addition is the opt-out label:
@@ -128,6 +137,38 @@ on:
         type: number
         required: false
         default: 30
+      close_mode:
+        description: >-
+          How PRs are closed. `inactivity` (default, unchanged): actions/stale
+          marks a PR stale after days_before_pr_stale without updates and
+          closes it days_before_pr_close later; any activity resets the clock.
+          `age`: an open PR whose created_at is more than max_pr_age_days ago
+          is closed with age_close_pr_message EVEN IF it was updated recently,
+          unless it is exempt. The days_before_pr_* inputs are ignored in age
+          mode. Issues follow days_before_issue_* in both modes.
+        type: string
+        required: false
+        default: inactivity
+      max_pr_age_days:
+        description: >-
+          close_mode: age only. A PR opened more than this many days ago is
+          closed. Must be a positive whole number.
+        type: number
+        required: false
+        default: 14
+      age_close_pr_message:
+        description: >-
+          close_mode: age only. Comment posted when a PR is closed for age.
+          `{days}` and `{opt_out_label}` are replaced with max_pr_age_days and
+          opt_out_label.
+        type: string
+        required: false
+        default: >
+          Closing this PR automatically: it has been open for more than {days}
+          days. This repo closes PRs by age, not inactivity, so new commits or
+          comments do not keep a PR open. If it should stay open, add the
+          `{opt_out_label}` label and reopen it; labelled PRs are never closed
+          by this workflow.
       days_before_issue_stale:
         description: >-
           Days of issue inactivity before it's marked stale. -1 (default)
@@ -193,7 +234,8 @@ on:
           free to reopen when you pick it back up.
       dry_run:
         description: >-
-          Preview only — actions/stale runs in debug-only mode and no Slack
+          Preview only — actions/stale runs in debug-only mode, close_mode: age
+          only lists the PRs it would close (log + job summary), and no Slack
           digest is sent. Wire the caller's workflow_dispatch dry-run input here.
         type: boolean
         required: false
@@ -223,8 +265,22 @@ jobs:
           OPT_OUT_LABEL: ${{ inputs.opt_out_label }}
           EXEMPT_PR_LABELS: ${{ inputs.exempt_pr_labels }}
           EXEMPT_ISSUE_LABELS: ${{ inputs.exempt_issue_labels }}
+          CLOSE_MODE: ${{ inputs.close_mode }}
+          MAX_PR_AGE_DAYS: ${{ inputs.max_pr_age_days }}
         run: |
           set -euo pipefail
+          # Fail on a typo'd mode rather than silently running the other rule.
+          case "$CLOSE_MODE" in
+            inactivity) ;;
+            age)
+              if ! [[ "$MAX_PR_AGE_DAYS" =~ ^[0-9]+$ ]] || [ "$MAX_PR_AGE_DAYS" -lt 1 ]; then
+                echo "::error::max_pr_age_days must be a positive whole number (got '${MAX_PR_AGE_DAYS}')"
+                exit 1
+              fi ;;
+            *)
+              echo "::error::close_mode must be 'inactivity' or 'age' (got '${CLOSE_MODE}')"
+              exit 1 ;;
+          esac
           opt_out="$(printf '%s' "$OPT_OUT_LABEL" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           # Fail closed: the opt-out is a promise to every contributor in the
           # caller repo, so an empty or comma-split value is a misconfiguration,
@@ -257,8 +313,11 @@ jobs:
           # Issue closing is separate: -1 here does not stop an already-stale
           # issue closing when days-before-issue-close is 0 or more.
           days-before-issue-close: ${{ inputs.days_before_issue_close }}
-          days-before-pr-stale: ${{ inputs.days_before_pr_stale }}
-          days-before-pr-close: ${{ inputs.days_before_pr_close }}
+          # Age mode owns PR closing (step `age` below), so actions/stale
+          # neither marks nor closes PRs there. (-1 is truthy in an expression,
+          # so the && / || pick is safe.)
+          days-before-pr-stale: ${{ inputs.close_mode == 'age' && -1 || inputs.days_before_pr_stale }}
+          days-before-pr-close: ${{ inputs.close_mode == 'age' && -1 || inputs.days_before_pr_close }}
           stale-pr-label: ${{ inputs.stale_pr_label }}
           stale-issue-label: ${{ inputs.stale_issue_label }}
           exempt-pr-labels: ${{ steps.exempt.outputs.pr }}
@@ -280,6 +339,108 @@ jobs:
           close-issue-message: ${{ inputs.close_issue_message }}
           debug-only: ${{ inputs.dry_run || false }}
 
+      # close_mode: age. actions/stale cannot do this: it measures inactivity
+      # from updated_at, which any push or comment resets. Inputs arrive via
+      # env, never interpolated into the script, so a label or message cannot
+      # inject code.
+      - id: age
+        name: Close PRs older than max_pr_age_days (age mode)
+        if: ${{ inputs.close_mode == 'age' }}
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MAX_AGE_DAYS: ${{ inputs.max_pr_age_days }}
+          EXEMPT_LABELS: ${{ steps.exempt.outputs.pr }}
+          OPT_OUT_LABEL: ${{ inputs.opt_out_label }}
+          EXEMPT_DRAFT: ${{ inputs.exempt_draft_pr }}
+          EXEMPT_ALL_MILESTONES: ${{ inputs.exempt_all_milestones }}
+          EXEMPT_MILESTONES: ${{ inputs.exempt_milestones }}
+          EXEMPT_ASSIGNEES: ${{ inputs.exempt_assignees }}
+          OPS_PER_RUN: ${{ inputs.operations_per_run }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          MESSAGE: ${{ inputs.age_close_pr_message }}
+        with:
+          script: |
+            const env = process.env;
+            const list = (v) => (v || '').split(',').map((x) => x.trim()).filter(Boolean);
+            const maxAgeDays = Number(env.MAX_AGE_DAYS);
+            const cutoff = Date.now() - maxAgeDays * 86400000;
+            const exemptLabels = new Set(list(env.EXEMPT_LABELS));
+            const exemptMilestones = new Set(list(env.EXEMPT_MILESTONES));
+            const exemptAssignees = new Set(list(env.EXEMPT_ASSIGNEES).map((a) => a.toLowerCase()));
+            const exemptDraft = env.EXEMPT_DRAFT === 'true';
+            const exemptAllMilestones = env.EXEMPT_ALL_MILESTONES === 'true';
+            const dryRun = env.DRY_RUN === 'true';
+            let budget = Math.max(1, Number(env.OPS_PER_RUN) || 30);
+            const body = env.MESSAGE.split('{days}').join(String(maxAgeDays))
+              .split('{opt_out_label}').join(env.OPT_OUT_LABEL.trim());
+            const { owner, repo } = context.repo;
+
+            const skipReason = (pr) => {
+              const labels = pr.labels.map((l) => l.name);
+              const hit = labels.find((l) => exemptLabels.has(l));
+              if (hit) return `exempt label "${hit}"`;
+              if (pr.draft && exemptDraft) return 'draft (exempt_draft_pr)';
+              if (pr.milestone && (exemptAllMilestones || exemptMilestones.has(pr.milestone.title)))
+                return `milestone "${pr.milestone.title}"`;
+              const a = (pr.assignees || []).find((u) => exemptAssignees.has(u.login.toLowerCase()));
+              if (a) return `assignee ${a.login}`;
+              return null;
+            };
+
+            // Oldest first, so the operations budget goes to the PRs that are
+            // most overdue; the rest are picked up by the next run.
+            const closed = [];
+            const wouldClose = [];
+            let budgetHit = false;
+            let page = 1;
+            scan: while (true) {
+              if (budget < 1) { budgetHit = true; break; }
+              budget -= 1;
+              const { data } = await github.rest.pulls.list({
+                owner, repo, state: 'open', sort: 'created', direction: 'asc', per_page: 100, page,
+              });
+              for (const pr of data) {
+                if (Date.parse(pr.created_at) > cutoff) break scan; // ascending: the rest are younger
+                const why = skipReason(pr);
+                const ageDays = Math.floor((Date.now() - Date.parse(pr.created_at)) / 86400000);
+                if (why) { core.info(`#${pr.number} (${ageDays}d): skipped, ${why}`); continue; }
+                const entry = { number: pr.number, title: pr.title, pull_request: { url: pr.url }, age_days: ageDays };
+                if (dryRun) {
+                  core.info(`#${pr.number} (${ageDays}d): WOULD close`);
+                  wouldClose.push(entry);
+                  continue;
+                }
+                if (budget < 2) { budgetHit = true; break scan; } // comment + close
+                budget -= 2;
+                try {
+                  // Close first: a failed close must not leave a "closing this
+                  // PR" comment on a PR that stays open.
+                  await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'closed' });
+                } catch (e) {
+                  core.warning(`#${pr.number}: close failed (${e.message}); left open`);
+                  continue;
+                }
+                try {
+                  await github.rest.issues.createComment({ owner, repo, issue_number: pr.number, body });
+                } catch (e) {
+                  core.warning(`#${pr.number}: closed, but the explanation comment failed (${e.message})`);
+                }
+                core.info(`#${pr.number} (${ageDays}d): closed`);
+                closed.push(entry);
+              }
+              if (data.length < 100) break;
+              page += 1;
+            }
+            if (budgetHit)
+              core.warning('operations_per_run reached; remaining over-age PRs are left for the next run.');
+
+            const rows = (dryRun ? wouldClose : closed);
+            await core.summary
+              .addHeading(`${dryRun ? 'Would close' : 'Closed'} ${rows.length} PR(s) open > ${maxAgeDays} days${dryRun ? ' (dry run)' : ''}`, 3)
+              .addList(rows.map((r) => `#${r.number} (${r.age_days}d) ${r.title}`))
+              .write();
+            core.setOutput('closed-prs', JSON.stringify(closed));
+
       # Surface what the bot did in Slack, not just in-PR. The header and every
       # PR line name the source repo so batches from different repos posted to
       # the same channel are unambiguous line-by-line.
@@ -290,7 +451,8 @@ jobs:
         if: >-
           ${{ inputs.dry_run != true &&
             ( (steps.stale.outputs.staled-issues-prs != '' && steps.stale.outputs.staled-issues-prs != '[]') ||
-              (steps.stale.outputs.closed-issues-prs != '' && steps.stale.outputs.closed-issues-prs != '[]') ) }}
+              (steps.stale.outputs.closed-issues-prs != '' && steps.stale.outputs.closed-issues-prs != '[]') ||
+              (steps.age.outputs.closed-prs != '' && steps.age.outputs.closed-prs != '[]') ) }}
         env:
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_CHANNEL: ${{ inputs.slack_channel }}
@@ -301,6 +463,8 @@ jobs:
           ISSUE_DAYS_TO_CLOSE: ${{ inputs.days_before_issue_close }}
           STALED: ${{ steps.stale.outputs.staled-issues-prs }}
           CLOSED: ${{ steps.stale.outputs.closed-issues-prs }}
+          AGE_CLOSED: ${{ steps.age.outputs.closed-prs }}
+          MAX_AGE_DAYS: ${{ inputs.max_pr_age_days }}
         run: |
           set -euo pipefail
 
@@ -333,6 +497,7 @@ jobs:
           }
           WARN_LINES=$(fmt "$STALED")
           CLOSE_LINES=$(fmt "$CLOSED")
+          AGE_CLOSE_LINES=$(fmt "$AGE_CLOSED")
 
           # Name the repo in the header so two repos' batches in the same channel
           # aren't confused (a bare "#158" is ambiguous). Every PR line repeats it
@@ -366,6 +531,9 @@ jobs:
           fi
           if [ -n "$CLOSE_LINES" ]; then
             TEXT="${TEXT}"$'\n\n'"*Closed as stale:*"$'\n'"${CLOSE_LINES}"
+          fi
+          if [ -n "$AGE_CLOSE_LINES" ]; then
+            TEXT="${TEXT}"$'\n\n'"*Closed — open longer than ${MAX_AGE_DAYS} days:*"$'\n'"${AGE_CLOSE_LINES}"
           fi
 
           PAYLOAD=$(jq -nc --arg channel "$SLACK_CHANNEL" --arg text "$TEXT" \
