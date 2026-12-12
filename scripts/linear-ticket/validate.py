@@ -89,6 +89,10 @@ def warning(msg: str) -> None:
     print(f"::warning::{msg}", file=sys.stderr, flush=True)
 
 
+def notice(msg: str) -> None:
+    print(f"::notice::{msg}", file=sys.stderr, flush=True)
+
+
 def summary(msg: str) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not path:
@@ -470,9 +474,9 @@ class Validator:
                   "signal workflow must run on pull_request; refusing to validate.")
             return 1
 
-        self.pr_number = self._resolve_pr(event, head_sha)
+        self.pr_number, resolve_exit = self._resolve_pr(event, head_sha)
         if self.pr_number is None:
-            return 1  # error already reported
+            return resolve_exit  # outcome already reported
 
         pr = self.gh.get(f"/repos/{self.gh.repo}/pulls/{self.pr_number}")
         if not pr:
@@ -569,31 +573,56 @@ class Validator:
             "Linear-ticket requirement applies.")
         return None
 
-    def _resolve_pr(self, event: dict, head_sha: str) -> int | None:
+    def _resolve_pr(self, event: dict, head_sha: str) -> tuple[int | None, int]:
         """Exactly one open PR. Same-repo runs carry workflow_run.pull_requests; fork runs do
-        not, so fall back to the commit->PR association (GitHub-owned data either way)."""
+        not, so fall back to the commit->PR association (GitHub-owned data either way).
+
+        Returns (pr_number, exit_code); exit_code is meaningful only when pr_number is None.
+        A PR that merged or closed between the signal run and this one is a no-op (exit 0, no
+        status, no comment): there is nothing left to gate, and failing would only paint the
+        default branch red. That needs every candidate READ as closed — a candidate whose
+        state could not be fetched leaves the result unknown, which still fails closed, as do
+        no candidates at all and more than one open PR.
+        """
         wr = event.get("workflow_run") or {}
         candidates = [pr.get("number") for pr in (wr.get("pull_requests") or []) if pr.get("number")]
         if not candidates:
             assoc = self.gh.get(f"/repos/{self.gh.repo}/commits/{head_sha}/pulls") or []
             candidates = [
                 pr.get("number") for pr in assoc
-                if pr.get("state") == "open"
+                if pr.get("number")
                 and (pr.get("base") or {}).get("repo", {}).get("full_name") == self.gh.repo
             ]
 
         open_prs: list[int] = []
+        closed_prs: list[int] = []
+        unreadable = 0
         for number in dict.fromkeys(candidates):  # de-dup, preserve order
             data = self.gh.get(f"/repos/{self.gh.repo}/pulls/{number}")
-            if data and data.get("state") == "open":
+            state = (data or {}).get("state")
+            if state == "open":
                 open_prs.append(number)
+            elif state == "closed":
+                closed_prs.append(number)
+            else:
+                unreadable += 1
 
-        if len(open_prs) != 1:
-            error(f"Expected exactly one open PR associated with {head_sha}, found "
-                  f"{len(open_prs)} (event={wr.get('event')}). Refusing to publish an "
-                  "ambiguous result.")
-            return None
-        return open_prs[0]
+        if len(open_prs) == 1:
+            return open_prs[0], 0
+
+        if not open_prs and closed_prs and not unreadable:
+            joined = ", ".join(f"#{n}" for n in closed_prs)
+            notice(f"PR {joined} associated with {head_sha} is already merged or closed; "
+                   "nothing to validate. Skipping without publishing a status.")
+            summary("## linear-ticket: skipped")
+            summary("")
+            summary(f"PR {joined} was already merged or closed when this run started.")
+            return None, 0
+
+        error(f"Expected exactly one open PR associated with {head_sha}, found "
+              f"{len(open_prs)} (closed={len(closed_prs)}, unreadable={unreadable}, "
+              f"event={wr.get('event')}). Refusing to publish an ambiguous result.")
+        return None, 1
 
     def _query_attachments(self, html_url: str):
         """attachmentsForURL(this PR) with bounded retry for the async-link race (design §5
