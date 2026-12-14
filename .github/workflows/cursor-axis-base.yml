@@ -142,8 +142,8 @@ permissions:
 env:
   # Same pin as cursor-review.yml's (a test keeps them equal); consumed by
   # .github/cursor-review/install-cursor-cli.sh.
-  CURSOR_CLI_VERSION: 2026.11.22-e9042b2
-  CURSOR_CLI_SHA256: 7663b1c5d1b56e095ef8e23bef38d66df6cfd665c4873470214e0e411f0f97b3
+  CURSOR_CLI_VERSION: 2026.12.10-bbb5732
+  CURSOR_CLI_SHA256: 05cc4609d415b89d2ef087739d98c08c1cef8e01f96ffaf8ead766bab7794df5
   CURSOR_REVIEW_ASSETS: ${{ github.workspace }}/_cursor_approve_assets/.github/cursor-review
   CURSOR_APPROVE_ASSETS: ${{ github.workspace }}/_cursor_approve_assets/.github/cursor-approve
 
