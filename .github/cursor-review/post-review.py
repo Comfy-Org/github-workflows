@@ -12,7 +12,8 @@ Findings file shape:
             ...
         ],
         "panel": [
-            {"model": str, "review_type": str, "status": "ok"|"error"},
+            {"model": str, "review_type": str, "status": "ok"|"error",
+             "error_class"?: str, "error_reset"?: str, "error"?: str},
             ...
         ]
     }
@@ -46,6 +47,7 @@ empty — this job's copy of ledger.json is not what the judge saw.
 """
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -2029,16 +2031,22 @@ def strip_severity_badge(severity: str, body: str) -> str:
     return body[len(badge):] if body.startswith(badge) else body
 
 
-def render_round_sentinel(head: str, base: str, merge_base: str) -> str:
+def render_round_sentinel(head: str, base: str, merge_base: str, base_ref: str = "") -> str:
     """The round sentinel: what THIS round reviewed, and what it diffed against.
 
     Read back by build-ledger.py from the last consolidated review, and used by the
     next round's incremental block to pin the OLD patch to the merge base this round
     used rather than recomputing one from a base that may since have moved.
 
-    Every field is a 40-hex commit SHA or the empty string — see `_ROUND_SHA_RE`. The
-    JSON is sorted-key and separator-tight so the line is byte-stable across rounds,
-    which is what lets a reader pin the opener as one exact literal.
+    Every SHA field is a 40-hex commit SHA or the empty string — see `_ROUND_SHA_RE`.
+    `base_ref` is the name of the base BRANCH this round reviewed against (not a SHA):
+    hex-encoded so no ref name can carry `-->`, `"`, a newline or a `::` workflow
+    command into the comment or whatever echoes it, exactly as auto-approve.py's own
+    base marker encodes it. auto-approve.py's `approve-only` reads it back to drop the
+    axes-only lane when the PR has been retargeted since the panel reviewed it (the
+    head-to-head compare the lane scopes against never sees the base). Empty when
+    unknown. The JSON is sorted-key and separator-tight so the line is byte-stable
+    across rounds, which is what lets a reader pin the opener as one exact literal.
     """
 
     def field(value) -> str:
@@ -2046,7 +2054,15 @@ def render_round_sentinel(head: str, base: str, merge_base: str) -> str:
         return text if _ROUND_SHA_RE.match(text) else ""
 
     payload = json.dumps(
-        {"base": field(base), "head": field(head), "merge_base": field(merge_base)},
+        {
+            "base": field(base),
+            # Encoded exactly, never stripped: `str.strip()` also eats Unicode
+            # whitespace a branch name may carry, and the reader compares the
+            # decoded value byte-for-byte against the live `base.ref`.
+            "base_ref": (base_ref or "").encode("utf-8").hex(),
+            "head": field(head),
+            "merge_base": field(merge_base),
+        },
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -2419,6 +2435,20 @@ def render_findings_markdown(review_body: str, comments: list[dict]) -> str:
     return md
 
 
+def _load_cell_error():
+    """cell-error.py, which writes a Cursor cell's `error_class`, for reading it
+    back — or None, and the summary then reads as it did before the field."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cell-error.py")
+        spec = importlib.util.spec_from_file_location("cell_error", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception as e:  # noqa: BLE001 - a missing label never costs the review
+        print(f"Could not load cell-error.py; failed cells are labelled by status only: {e}", file=sys.stderr)
+        return None
+
+
 def build_panel_summary(panel: list[dict]) -> str:
     if not panel:
         return ""
@@ -2426,16 +2456,43 @@ def build_panel_summary(panel: list[dict]) -> str:
     failed = [c for c in panel if c.get("status") != "ok"]
     parts = [f"_Panel: {ok}/{len(panel)} reviewers contributed findings._"]
     if failed:
+        cell_error = _load_cell_error()
+
+        # A Cursor cell that failed on a recognised CLI error is labelled by its
+        # class (cell-error.py's `error_class`, re-validated on read); any other
+        # by its status.
+        def state(c):
+            kind = cell_error.cell_class(c) if cell_error else ""
+            return cell_error.CLASS_LABEL[kind] if kind else c.get("status", "?")
+
+        # A direct-API cell (counted only when it replaces the Cursor OpenAI
+        # lane) is named with its backend, so a reader can tell it from a
+        # Cursor cell of the same model id.
         names = ", ".join(
-            f"{c.get('model','?')}:{c.get('review_type','?')} ({c.get('status','?')})"
+            f"{c.get('model','?')}:{c.get('review_type','?')} "
+            f"({'direct, ' if c.get('direct') is True else ''}{state(c)})"
             for c in failed
         )
         parts.append(f"_Reviewers that did not contribute: {names}_")
+        # One line per distinct cause, so six cells on one usage limit print one.
+        # Built from fixed sentences and a shape-checked reset only: the cell's
+        # own `error` text never reaches the review.
+        for cause, advice, n in cell_error.actionable_causes(failed) if cell_error else []:
+            parts.append(f"_⚠️ {n} {'reviewer' if n == 1 else 'reviewers'}: {cause}; {advice}._")
     return "\n\n".join(parts)
 
 
+def panel_cause_known(panel: list[dict]) -> bool:
+    """True when EVERY failed cell carries a cause the panel summary names: one
+    unexplained cell still needs the run logs."""
+    cell_error = _load_cell_error()
+    failed = [c for c in panel or [] if not isinstance(c, dict) or c.get("status") != "ok"]
+    causes = cell_error.actionable_causes(failed) if cell_error and failed else []
+    return bool(causes) and sum(n for *_, n in causes) == len(failed)
+
+
 def normalize_comments(
-    findings: list[dict], shown_repeat_urls: frozenset[str] | None = None
+    findings: list[dict], shown_repeat_urls: frozenset[str] | None = None, non_gating=None
 ) -> list[dict]:
     """Build sorted, severity-tagged inline comments from raw judge findings.
 
@@ -2447,7 +2504,13 @@ def normalize_comments(
 
     `shown_repeat_urls` is threaded straight to repeat_url_of; None (the default,
     which keeps every existing caller unchanged) means shape-only.
+
+    `non_gating` (approve_scope `delta`, see load_non_gating) is a predicate over
+    the raw finding: True appends the non-gating note + marker AFTER the model's
+    text. The marker is stripped out of every model body first, so a finding can
+    never exempt itself from auto-approve's gate by echoing it.
     """
+    marker = NON_GATING_MARKER
     enriched = []
     for finding in findings:
         if not isinstance(finding, dict):
@@ -2511,7 +2574,10 @@ def normalize_comments(
                     # same escape and fails identically, leaving the review only in the
                     # job summary — the one copy that WAS sanitized, so the two channels
                     # would disagree on the finding's text.
-                    "body": encodable(badge + neutralize_mentions(body) + repeat_line),
+                    "body": encodable(
+                        badge + strip_non_gating(neutralize_mentions(body)) + repeat_line
+                        + (f"\n\n{NON_GATING_NOTE}\n{marker}" if non_gating and non_gating(finding) else "")
+                    ),
                 },
             }
         )
@@ -2558,6 +2624,74 @@ def warn_membership_guard_off() -> None:
         "(membership against the ledger the judge was shown is OFF).",
         flush=True,
     )
+
+
+# Mirrors auto-approve.NON_GATING_MARKER / NON_GATING_NOTE (a test pins them equal).
+NON_GATING_MARKER = "<!-- cursor-review-non-gating -->"
+NON_GATING_NOTE = "_Outside this round's changes: not blocking auto-approve._"
+
+
+def strip_non_gating(text: str) -> str:
+    """`text` with every NON_GATING_MARKER and NON_GATING_NOTE removed — to a fixpoint.
+
+    One replace() pass never re-scans its own output, so a nested copy
+    (`<!-- cursor-review-non<!-- cursor-review-non-gating -->-gating -->`) would
+    collapse INTO the marker and let model text exempt its own finding. The note
+    goes too, so a gating thread cannot display the trusted non-blocking line.
+    Each pass that changes anything shortens the text, so this terminates.
+    """
+    text = str(text)
+    while True:
+        stripped = text.replace(NON_GATING_MARKER, "").replace(NON_GATING_NOTE, "")
+        if stripped == text:
+            return text
+        text = stripped
+
+
+def load_non_gating(args):
+    """The approve_scope `delta` predicate for normalize_comments, or None.
+
+    Resolved by auto-approve.py's own resolve_scope/non_gating — the same call its
+    `decide` makes over the same inputs — so the thread a reader sees marked
+    non-blocking is exactly the finding the gate did not count. Any failure (no
+    threshold, a `full` scope, an unreadable input) marks nothing: an unmarked
+    thread is the fail-closed direction, since it blocks.
+    """
+    # Cleared first: only a snapshot this call completes may reach decide, whose
+    # missing-snapshot fallback is `full` — the same "mark nothing" as here.
+    out = getattr(args, "open_anchors_out", "") or ""
+    if out:
+        try:
+            os.remove(out)
+        except OSError:
+            pass  # absent (the usual case); decide also rejects another commit's
+    threshold = (getattr(args, "approve_threshold", "") or "").strip().lower()
+    if not threshold:
+        return None
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "auto-approve.py")
+        spec = importlib.util.spec_from_file_location("auto_approve", path)
+        approve = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(approve)
+        threshold = approve.validate_threshold(threshold)
+        requested = approve.validate_scope(getattr(args, "approve_scope", "") or "")
+        scope = approve.resolve_scope(
+            requested,
+            getattr(args, "incremental_state", "") or "",
+            approve._read_optional(getattr(args, "incremental", "") or ""),
+            approve._read_json_optional(getattr(args, "ledger", "") or ""),
+        )
+        # The earlier open-thread anchors, read before this round's threads exist
+        # and saved for decide, which matches the SAME snapshot rather than
+        # re-reading (a later read could disagree with what was marked here).
+        scope = approve.with_open_anchors(scope, args.repo, int(args.pr_number))
+        approve.write_open_anchors(out, scope, args.commit_sha)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - fail closed: mark nothing
+        print(f"Could not resolve approve_scope, marking no finding non-gating: {e}", file=sys.stderr)
+        return None
+    if scope["scope"] != approve.SCOPE_DELTA:
+        return None
+    return lambda finding: approve.non_gating(finding, threshold, scope)
 
 
 def load_shown_repeat_urls(path) -> frozenset[str] | None:
@@ -2819,7 +2953,10 @@ def post_error_review(repo, pr_number, commit_sha, header, error_message):
     fence = "`" * max(3, longest + 1)
     unclamped = (
         f"{header}\n\n⚠️ **Review failed**\n\n{fence}\n{safe}\n{fence}\n\n"
-        "Re-trigger by removing and re-adding the `cursor-review` label."
+        # BE-19527: this review sits on the head, so the gate's `dup` step skips
+        # a relabel alone, and a COMMENT review cannot be dismissed.
+        "Re-trigger by pushing a commit so the head moves (an empty one is enough), then removing and "
+        "re-adding the `cursor-review` label."
     )
     body_text = clamp_review_body(unclamped)
     payload = json.dumps(
@@ -2871,6 +3008,16 @@ def main():
         ),
     )
     parser.add_argument(
+        "--base-ref",
+        default="",
+        help=(
+            "The PR's base-branch NAME for this round, recorded (hex-encoded) in the "
+            "round sentinel. auto-approve.py's approve-only reads it to drop the "
+            "axes-only lane when the PR has been retargeted since this round. Empty "
+            "(unknown) is recorded as empty, which the reader fails closed on."
+        ),
+    )
+    parser.add_argument(
         "--merge-base-sha",
         default="",
         help=(
@@ -2905,12 +3052,28 @@ def main():
             "job's own copy of ledger.json is not what the judge saw."
         ),
     )
+    # approve_scope: the same inputs auto-approve.py `decide` reads, so
+    # the threads it does not count can say so. Empty threshold = mark nothing.
+    parser.add_argument("--approve-threshold", default="")
+    parser.add_argument("--approve-scope", default="full")
+    parser.add_argument("--incremental", default="")
+    parser.add_argument("--incremental-state", default="")
+    parser.add_argument("--open-anchors-out", default="",
+                        help="where to save the earlier open-thread snapshot auto-approve.py decide reads")
     parser.add_argument(
         "--ledger-note",
         default=None,
         help=(
             "Prior-review ledger line for the header — either the round/ledger summary "
             "or the 'context unavailable' banner. Empty/absent renders nothing."
+        ),
+    )
+    parser.add_argument(
+        "--runner-note",
+        default=None,
+        help=(
+            "Which runner a lane fell back to, e.g. the direct Anthropic lanes on "
+            "Cursor after the key probed unusable. Empty/absent renders nothing."
         ),
     )
     args = parser.parse_args()
@@ -2930,7 +3093,7 @@ def main():
     # shape outright besides, so a sentinel there could only ever be misleading; the
     # all-failed body carries no such shape, which is why withholding it is the control.
     review_header = "{}\n{}".format(
-        header, render_round_sentinel(args.commit_sha, args.base_sha, args.merge_base_sha)
+        header, render_round_sentinel(args.commit_sha, args.base_sha, args.merge_base_sha, args.base_ref)
     )
     banners = ""
     if args.notice:
@@ -2942,6 +3105,10 @@ def main():
         # banner case matters most: a re-review that ran WITHOUT prior context
         # must never look identical to a genuine first-round review.
         banners += f"\n\n_{neutralize_mentions(args.ledger_note.strip())}_"
+    if args.runner_note and args.runner_note.strip():
+        # A fallback is a different panel than the caller configured: say so,
+        # or a Cursor-judged round reads as a direct-judged one.
+        banners += f"\n\n_{neutralize_mentions(args.runner_note.strip())}_"
     header += banners
     review_header += banners
 
@@ -2987,8 +3154,8 @@ def main():
             body_text = (
                 f"{header}\n\n⚠️ **Panel did not produce any findings.**\n\n"
                 "Every reviewer in the matrix failed to contribute — see the "
-                "panel summary for which cells errored, and the run logs for "
-                "the underlying cause."
+                "panel summary for which cells errored, and "
+                + ("why." if panel_cause_known(panel) else "the run logs for the underlying cause.")
             )
         else:
             body_text = f"{review_header}\n\n✅ No high-signal findings."
@@ -3034,7 +3201,7 @@ def main():
         shown_repeat_urls = frozenset()
     else:
         shown_repeat_urls = load_shown_repeat_urls(args.ledger)
-    enriched = normalize_comments(findings, shown_repeat_urls)
+    enriched = normalize_comments(findings, shown_repeat_urls, load_non_gating(args))
     enriched, repeats_dropped = enforce_repeat_cap(enriched)
     # Anchor-aware split. The COUNT below stays the total across both halves — a finding
     # that lands in the body is still a finding, and a headline that shrank because an

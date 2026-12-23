@@ -33,10 +33,16 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: Comfy-Org/github-workflows/.github/workflows/cursor-review.yml@55d3b34779fb38b1e133b34d60cc8cd6cd70eb2c # github-workflows main (55d3b34)
+    uses: Comfy-Org/github-workflows/.github/workflows/cursor-review.yml@914b7998b1ed8d511ba70bcae302799bf878d0f7 # github-workflows main (914b799)
     with:
       # Keep the assets ref in lock-step with the `uses:` ref above.
-      workflows_ref: 55d3b34779fb38b1e133b34d60cc8cd6cd70eb2c
+      workflows_ref: 914b7998b1ed8d511ba70bcae302799bf878d0f7
+      # No `panel_models:` here on purpose. The reusable now reads the
+      # CURSOR_PANEL_MODELS variable itself, resolved against this repo and the
+      # org, so wiring the same variable through an input would be redundant.
+      # Set the variable to run a panel experiment; see
+      # docs/callers/cursor-review.md "Running a model experiment" for the
+      # catalog-id and ZDR caveats.
       # No vendored/generated content in this repo; defensive excludes only.
       # These live in extra_generated_globs, not diff_excludes: since BE-7633
       # diff_excludes leaves the reviewed diff but is still COUNTED against

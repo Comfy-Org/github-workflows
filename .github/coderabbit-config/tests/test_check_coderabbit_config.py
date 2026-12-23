@@ -11,7 +11,7 @@ happened, not from invented ones:
     a `golangci-lint: enabled: false` into the schema default of `true`;
   * a `reviews.tools.github-checks.timeout_ms` that upstream has since removed —
     live in six org repos at the time of writing, and the whole reason the
-    unknown-key check cannot stop at the five objects the schema closes
+    unknown-key check cannot stop at the seven objects the schema closes
     explicitly (see `ClosedByOmissionTest`).
 
 Every test validates against the REAL vendored schema rather than a toy one, so
@@ -37,6 +37,14 @@ SCHEMA_PATH = os.path.join(
 
 with open(SCHEMA_PATH, "r", encoding="utf-8") as _f:
     SCHEMA = json.load(_f)
+
+# The vendored schema with every `additionalProperties: false` dropped, so every
+# object declaring `properties` is closed BY OMISSION. Since #467's refresh the
+# vendored copy closes all of them explicitly, which leaves `_walk_unknown_keys`
+# nothing of its own to find there; the tests of the walk's OWN bounds run
+# against this instead, so it is still the walk that finds (or fails to reach)
+# the key — not jsonschema answering for it.
+OMISSION_SCHEMA = checker._without_stripping(SCHEMA)
 
 VALID = """\
 language: en-US
@@ -429,8 +437,11 @@ class MainTest(unittest.TestCase):
 class ClosedByOmissionTest(unittest.TestCase):
     """Unknown keys inside objects the schema closes by saying nothing.
 
-    Upstream declares `additionalProperties: false` on five objects and leaves 103
-    more with a `properties` block and no statement about anything else. CodeRabbit
+    Upstream used to declare `additionalProperties: false` on seven objects and
+    leave 105 more with a `properties` block and no statement about anything else;
+    since #467's refresh it closes all 112 explicitly, so against the vendored
+    schema jsonschema reports every one of these, and the walk's own bounds are
+    tested against `OMISSION_SCHEMA`. CodeRabbit
     strips an unrecognized key in either kind, so both must be reported — and the
     two halves must stay disjoint, since one fires only where the keyword is
     present and the other only where it is absent.
@@ -594,7 +605,7 @@ class ClosedByOmissionTest(unittest.TestCase):
 
     def test_findings_count_toward_the_shared_cap_and_note_the_truncation(self):
         # The cap is over BOTH halves. Half the unknown keys here are root-level
-        # (jsonschema's) and half are nested (the walk's).
+        # and half are nested (the walk's before #467; jsonschema's since).
         root = "".join(f"unknown_root_{i}: 1\n" for i in range(60))
         nested = "reviews:\n" + "".join(f"  unknown_nested_{i}: 1\n" for i in range(60))
         findings, notes = checker.validate(root + nested, SCHEMA)
@@ -605,7 +616,7 @@ class ClosedByOmissionTest(unittest.TestCase):
         # A partial scan must never read like a completed one. Forced via the
         # budget rather than a megabyte fixture.
         with budget(keys=1):
-            findings, _notes = checker.validate(STALE_GITHUB_CHECKS, SCHEMA)
+            findings, _notes = checker.validate(STALE_GITHUB_CHECKS, OMISSION_SCHEMA)
         self.assertEqual(len(findings), 1, msg=f"{messages(findings)}")
         severity, path, _line, message = findings[0]
         self.assertEqual(severity, "warning")
@@ -617,9 +628,9 @@ class ClosedByOmissionTest(unittest.TestCase):
         # to exit 0 even for a repo that asked for unknown keys to FAIL — a green
         # check over keys nothing looked at. Warn-only mode is unchanged.
         with budget(keys=1):
-            warn, _ = checker.validate(STALE_GITHUB_CHECKS, SCHEMA)
+            warn, _ = checker.validate(STALE_GITHUB_CHECKS, OMISSION_SCHEMA)
             strict, _ = checker.validate(
-                STALE_GITHUB_CHECKS, SCHEMA, strict_unknown_keys=True
+                STALE_GITHUB_CHECKS, OMISSION_SCHEMA, strict_unknown_keys=True
             )
         self.assertEqual(severities(warn), ["warning"])
         self.assertEqual(severities(strict), ["error"])
@@ -627,7 +638,7 @@ class ClosedByOmissionTest(unittest.TestCase):
     def test_a_depth_cutoff_is_reported_like_an_exhausted_budget(self):
         # Both are "I did not see the whole document"; only one used to be said.
         with budget(depth=0):
-            findings, _ = checker.validate(STALE_GITHUB_CHECKS, SCHEMA)
+            findings, _ = checker.validate(STALE_GITHUB_CHECKS, OMISSION_SCHEMA)
         self.assertEqual(len(findings), 1, msg=f"{messages(findings)}")
         self.assertIn("were NOT checked", findings[0][3])
 
@@ -637,9 +648,9 @@ class ClosedByOmissionTest(unittest.TestCase):
         # is complete, and saying otherwise cries wolf on every exact fit.
         text = "reviews:\n  profil: chill\n"
         with budget(keys=4):  # two node visits + two keys
-            exact, _ = checker.validate(text, SCHEMA)
+            exact, _ = checker.validate(text, OMISSION_SCHEMA)
         with budget(keys=3):
-            short, _ = checker.validate(text, SCHEMA)
+            short, _ = checker.validate(text, OMISSION_SCHEMA)
         self.assertEqual([f[1] for f in exact], ["reviews.profil"])
         self.assertEqual([f[1] for f in short], ["(document root)"])
 
@@ -722,6 +733,44 @@ class CapAndBudgetTest(unittest.TestCase):
         rejecting = [f for f in findings if "characters" in f[3]]
         self.assertEqual(len(rejecting), 1, msg="the maxLength error was capped away")
         self.assertIn("error", severities(findings))
+
+    def test_a_rejecting_error_is_not_crowded_out_before_ranking_either(self):
+        # The stage BEFORE `_apply_cap`: `islice(iter_errors(...))` is FIFO in
+        # schema order, and `auto_approvals.overrides[]` is an array of closed
+        # objects with no `maxItems`, so 150 elements each carrying one unknown
+        # key emit 150 stripped errors ahead of the `maxLength` violation in the
+        # later `path_instructions`. Without the rejecting-only second pass the
+        # islice keeps none of it and the file exits 0.
+        overrides = "".join("      - enabled: false\n        bogus: 1\n" for _ in range(150))
+        text = (
+            "reviews:\n  auto_approvals:\n    overrides:\n" + overrides
+            + "  path_instructions:\n    - path: x\n      instructions: "
+            + ("y" * 20_001) + "\n"
+        )
+        findings, notes = checker.validate(text, SCHEMA)
+        self.assertEqual(len(findings), checker.MAX_FINDINGS)
+        self.assertTrue(any("were dropped" in n for n in notes), msg=f"{notes}")
+        rejecting = [f for f in findings if "characters" in f[3]]
+        self.assertEqual(len(rejecting), 1, msg="the maxLength error was sliced away")
+        self.assertIn("path_instructions", rejecting[0][1])
+        self.assertIn("error", severities(findings))
+
+    def test_the_rejecting_only_schema_opens_nothing_inside_a_branch(self):
+        # Opening a closed object inside `anyOf` would change which documents
+        # that branch accepts, i.e. hide a rejecting error rather than isolate it.
+        schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "a": {"type": "object", "additionalProperties": False, "properties": {}},
+                "b": {"anyOf": [{"type": "object", "additionalProperties": False}]},
+            },
+        }
+        opened = checker._without_stripping(schema)
+        self.assertNotIn("additionalProperties", opened)
+        self.assertNotIn("additionalProperties", opened["properties"]["a"])
+        self.assertIs(opened["properties"]["b"]["anyOf"][0]["additionalProperties"], False)
+        self.assertIs(schema["additionalProperties"], False, msg="the input was mutated")
 
     def test_the_unknown_key_fan_out_stops_working_at_the_cap(self):
         # The cap bounds the OUTPUT; this bounds the WORK. `k00000: 1` is ten
@@ -1002,7 +1051,7 @@ class CapAndBudgetTest(unittest.TestCase):
         # The budget is charged per node visit as well as per key, so a
         # list-heavy document exhausts it after far fewer than MAX_WALK_KEYS keys.
         with budget(keys=1):
-            findings, _ = checker.validate(STALE_GITHUB_CHECKS, SCHEMA)
+            findings, _ = checker.validate(STALE_GITHUB_CHECKS, OMISSION_SCHEMA)
         self.assertIn("keys and nodes", findings[0][3])
 
 
@@ -1056,8 +1105,21 @@ class OpennessTest(unittest.TestCase):
             else:
                 omitted.append(node)
         # Not an arbitrary snapshot: this is the size of the gap being closed.
-        self.assertEqual(len(explicit), 5)
-        self.assertEqual(len(omitted), 104)
+        # `omitted` grows by one per object the upstream schema adds without an
+        # opener -- 103 at #179, 104 at #215, 105 once #250 vendored the `vale`
+        # tool. `explicit` is the load-bearing half: every member must be CLOSED
+        # with `additionalProperties: false` (asserted below), so growth there
+        # means more explicitly closed objects, never a new way to open one. It went
+        # 5 -> 7 when upstream added `reviews.auto_approvals` and its
+        # `overrides[]` items, both closed that way. #467's refresh then closed
+        # EVERY object explicitly -- 7 -> 112, 105 -> 0 -- so the walk has no
+        # by-omission surface left against this schema; it stays as the guard
+        # for a refresh that drops the keyword again. Bump these deliberately,
+        # never to go green.
+        self.assertEqual(len(explicit), 112)
+        for one in explicit:
+            self.assertIs(one.get("additionalProperties"), False, msg=f"{list(one)}")
+        self.assertEqual(len(omitted), 0)
 
     def test_every_explicitly_open_object_uses_additional_properties(self):
         # The audit behind `_OPENER_KEYWORDS`: the schema uses one opener today,
@@ -1089,11 +1151,15 @@ class OpennessTest(unittest.TestCase):
         order, so a file-rejecting error arriving past the cap is deleted before
         ranking ever sees it — the same exit-0-on-a-whole-file-rejection the rank
         exists to prevent. It needs MAX_FINDINGS *stripped* errors ahead of it
-        (one rejecting error among them and the exit code is 1 regardless), and
-        against THIS schema that cannot be assembled. Four facts make it so, each
-        asserted below rather than summarized in a number — `maxItems` is NOT one
-        of them as a multiplicity bound, because jsonschema keeps validating
-        elements past it (a 150-element array really does raise 150 of them).
+        (one rejecting error among them and the exit code is 1 regardless).
+        Until `reviews.auto_approvals.overrides` that could not be assembled
+        against THIS schema; that array is the one exception, and the checker now
+        re-collects rejecting errors in a second pass whenever the cap is hit (see
+        `CapAndBudgetTest`). The facts below are still asserted rather than
+        summarized in a number, so a refresh that adds ANOTHER unbounded source
+        names it here — `maxItems` is NOT one of them as a multiplicity bound,
+        because jsonschema keeps validating elements past it (a 150-element
+        array really does raise 150 of them).
         """
         stripped_false, unbounded_multipliers, arrays_over_closed = [], [], []
 
@@ -1149,7 +1215,28 @@ class OpennessTest(unittest.TestCase):
         #    exceeding it raises a REJECTING `maxItems` error, and `iter_errors`
         #    walks a node's keywords in schema key order, so that error is emitted
         #    ahead of the element errors it would otherwise be buried under.
-        for path, array in [x for x in arrays_over_closed if isinstance(x, tuple)]:
+        #    Except the arrays listed here, which declare no `maxItems` at all and
+        #    are what the checker's rejecting-only second pass exists for. The
+        #    set went 1 -> 9 with #467's refresh, which closed the item objects
+        #    of eight more uncapped arrays.
+        uncapped = {
+            "$.properties.reviews.properties.auto_approvals.properties.overrides",
+            "$.properties.reviews.properties.path_instructions",
+            "$.properties.reviews.properties.labeling_instructions",
+            "$.properties.reviews.properties.suggested_reviewers_instructions",
+            "$.properties.reviews.properties.suggested_reviewers_instructions.items.properties.reviewers",
+            "$.properties.code_generation.properties.docstrings.properties.path_instructions",
+            "$.properties.code_generation.properties.unit_tests.properties.path_instructions",
+            "$.properties.issue_enrichment.properties.labeling.properties.labeling_instructions",
+            "$.properties.knowledge_base.properties.code_guidelines.properties.filePatterns",
+        }
+        arrays = [x for x in arrays_over_closed if isinstance(x, tuple)]
+        self.assertEqual(
+            {path for path, array in arrays if "maxItems" not in array}, uncapped
+        )
+        for path, array in arrays:
+            if path in uncapped:
+                continue
             keys = list(array.keys())
             self.assertIn("maxItems", keys, msg=path)
             self.assertLess(keys.index("maxItems"), keys.index("items"), msg=path)

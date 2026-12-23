@@ -193,6 +193,23 @@ ROWS = (
         expect_header_with=False,
     ),
     Row(workflow="assign-reviewers", sentinel="reviewer_config_path"),
+    # The cursor-approve family shares one guide, one Inputs table each. Their
+    # header comments document inputs in prose and leave `with:` to the guide;
+    # the base is never called by consumers, so it has no example at all. The
+    # two checkout axes add `axis_direct_model`, so they get their own table.
+    Row(workflow="axis-business", sentinel="commit_sha", guide="docs/callers/cursor-approve.md",
+        inputs_heading="## Axis inputs", expect_header_with=False),
+    Row(workflow="axis-completeness", sentinel="commit_sha", guide="docs/callers/cursor-approve.md",
+        inputs_heading="## Axis inputs", expect_header_with=False),
+    Row(workflow="axis-conformance", sentinel="commit_sha", guide="docs/callers/cursor-approve.md",
+        inputs_heading="## Checkout axis inputs", expect_header_with=False),
+    Row(workflow="axis-correctness", sentinel="commit_sha", guide="docs/callers/cursor-approve.md",
+        inputs_heading="## Checkout axis inputs", expect_header_with=False),
+    Row(workflow="axis-design", sentinel="commit_sha", guide="docs/callers/cursor-approve.md",
+        inputs_heading="## Axis inputs", expect_header_with=False),
+    Row(workflow="cursor-approve", sentinel="workflows_ref", expect_header_with=False),
+    Row(workflow="cursor-axis-base", sentinel="axis", guide="docs/callers/cursor-approve.md",
+        inputs_heading="## Base inputs", expect_guide_with=False, expect_header_with=False),
     Row(workflow="coderabbit-config-validate", sentinel="workflows_ref"),
     Row(workflow="cursor-review-auto-label", sentinel="review_label"),
     # `## Configuration knobs` in the panel README is checked TWO-WAY, which is
@@ -215,6 +232,14 @@ ROWS = (
     # the two caller FILES in prose and leaves the fences to the guide.
     Row(
         workflow="linear-ticket",
+        sentinel="workflows_ref",
+        expect_header_with=False,
+    ),
+    # Same shape as linear-ticket: the header comment documents the two caller
+    # FILES in prose (see "Caller pattern:") and leaves the `with:` fences to
+    # the guide.
+    Row(
+        workflow="telemetry-cost-contract",
         sentinel="workflows_ref",
         expect_header_with=False,
     ),

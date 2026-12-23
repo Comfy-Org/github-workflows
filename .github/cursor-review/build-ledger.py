@@ -107,10 +107,42 @@ def _load_gate_unresolved():
 
 gate_unresolved = _load_gate_unresolved()
 CONSOLIDATED_MARKER = gate_unresolved.CONSOLIDATED_MARKER
+AUTO_RESOLVE_MARKER = gate_unresolved.AUTO_RESOLVE_MARKER
 
 # post-review.py renders every inline finding as "<emoji> **<Label>** — <body>".
 # Recovering the severity from that badge is reading back our own structured
 # rendering, not inferring a disposition from author prose.
+#
+# The vocabulary and the badge's shape are re-typed here as literals, NOT shared with
+# post-review.py's SEVERITY_LABEL/SEVERITY_EMOJI. `^\S*` swallows ANY leading run of
+# non-whitespace — today's emoji, one this version has never seen, or none at all — so
+# the ledger keeps parsing bodies written by an OLDER post-review.py still live on a
+# pinned caller ref; sharing the strict formatter would lose that. The tolerance is not
+# a check: a forged `<anything>**Critical** — ` prefix strips just as happily. What the
+# one caller actually enforces on the bodies it feeds here is _consolidated_reviews'
+# gate — author type Bot, PLUS a marker that this public repo puts within anyone's
+# reach — so the guarantee is "some Bot wrote it", not "this workflow wrote it". That
+# is enough only because clearing that gate already hands the forger the entry's whole
+# prose, badge or no badge. Narrow the prefix before pointing _strip_badge at imported
+# PR text, where the author is not gated at all.
+#
+# The literals pin the LABELS and the dash CHARACTER only; the `\s*` runs absorb any
+# spacing change. The duplication is pinned by test, not shared: test_build_ledger.py
+# drives post-review.py's real renderer through this pattern for every key of
+# SEVERITY_EMOJI — the table `normalize_severity` actually gates the renderable
+# vocabulary on — so adding a severity, renaming a label or changing the dash fails
+# there rather than silently stopping the strip.
+#
+# Two editing rules that red test cannot state for you:
+#   * ADD, never replace. On a label rename, keep the old label in the alternation
+#     beside the new one — rounds already posted by a caller pinned to an older ref
+#     still carry it. The dash has the IDENTICAL old-ref exposure, so a dash change
+#     means widening `—` to a character class holding both, not swapping it: replace
+#     it and those rounds stop stripping silently, with nothing left to fail.
+#   * A new label's lowercase MUST equal its severity key. _strip_badge derives the
+#     ledger's severity from `match.group(1).lower()`, so a label-only rename (`Nit`
+#     -> `Nitpick`, key still `nit`) files entries under a severity string none of
+#     post-review.py's tables use. Rename both, or map label -> key here.
 _BADGE_RE = re.compile(r"^\S*\s*\*\*(Critical|High|Medium|Low|Nit)\*\*\s*—\s*", re.UNICODE)
 
 # Every character that STARTS A NEW LINE for `str.splitlines()` — and so, plausibly,
@@ -281,6 +313,14 @@ BOT_USER_TYPE = "Bot"
 # thread to "answered" — that would let any passer-by spend the judge's repeat
 # budget and bury real findings. GitHub returns NONE/CONTRIBUTOR for outsiders.
 MAINTAINER_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+
+def _is_auto_resolve(comment: dict) -> bool:
+    """auto-approve.py's own "Resolved by auto-approve" reply. Posted under the
+    approver identity — often a maintainer account — it gives no technical reason,
+    so it is never an ANSWER: counting it would spend the judge's repeat budget on
+    the bot answering its own finding."""
+    return AUTO_RESOLVE_MARKER in ((comment or {}).get("body") or "")
 
 # The shape a demoted finding's re-raise lineage may have in the sentinel (BE-12534).
 # Duplicated from post-review.py's REPEAT_URL_PATTERN / REPEAT_URL_MAX_CHARS rather
@@ -692,8 +732,11 @@ def _resolve_lineage(url, by_id: dict, replies_by_root: dict, round_by_review: d
     answering = [
         reply
         for reply in replies_by_root.get(comment_id, [])
-        if (pr_author and ((reply.get("user") or {}).get("login") or "") == pr_author)
-        or (reply.get("author_association") or "") in MAINTAINER_ASSOCIATIONS
+        if not _is_auto_resolve(reply)
+        and (
+            (pr_author and ((reply.get("user") or {}).get("login") or "") == pr_author)
+            or (reply.get("author_association") or "") in MAINTAINER_ASSOCIATIONS
+        )
     ]
     # The most recent answer is the author's CURRENT position, the same rule
     # MAX_REPLIES_PER_ENTRY keeps the tail of a hot thread for.
@@ -1033,6 +1076,7 @@ def build_ledger(
                     pr_author and ((r.get("user") or {}).get("login") or "") == pr_author
                 ),
                 "is_maintainer": (r.get("author_association") or "") in MAINTAINER_ASSOCIATIONS,
+                "is_auto_resolve": _is_auto_resolve(r),
                 "text": _truncate(r.get("body") or "", max_body),
             }
             for r in chain
@@ -1043,7 +1087,9 @@ def build_ledger(
         # repeat slots and pushes genuine findings past the cap. Third-party
         # replies stay in the ledger (the judge reads them); they just don't
         # count as the finding having been addressed.
-        answered_count = sum(1 for r in replies if r["is_pr_author"] or r["is_maintainer"])
+        answered_count = sum(
+            1 for r in replies if (r["is_pr_author"] or r["is_maintainer"]) and not r["is_auto_resolve"]
+        )
         dropped_replies = 0
         if len(replies) > MAX_REPLIES_PER_ENTRY:
             dropped_replies = len(replies) - MAX_REPLIES_PER_ENTRY
@@ -1477,7 +1523,9 @@ def render_ledger_markdown(ledger: dict, audience: str = "panel") -> str:
             )
         for reply in entry["replies"]:
             who = _defang_fences(reply["author"]) or "unknown"
-            if reply["is_pr_author"]:
+            if reply.get("is_auto_resolve"):
+                tag = " (auto-approve resolving at or below its threshold — NOT an answer)"
+            elif reply["is_pr_author"]:
                 tag = " (PR author)"
             elif reply["is_maintainer"]:
                 tag = " (maintainer)"

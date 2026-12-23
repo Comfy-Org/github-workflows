@@ -161,6 +161,11 @@ def checks_out_pr_repo(job_lines):
     return False
 
 
+def calls_a_workflow(job_lines):
+    """True for a job that is a reusable-workflow call (`uses:` at job level)."""
+    return any(re.match(r"^    uses:\s", line) for line in code_lines(job_lines))
+
+
 def references_bot_key(job_lines):
     return any("BOT_APP_PRIVATE_KEY" in line for line in code_lines(job_lines))
 
@@ -298,7 +303,117 @@ class WorkflowJobIsolationTest(unittest.TestCase):
         holders = {
             name for name, body in self.jobs.items() if references_bot_key(body)
         }
-        self.assertEqual(holders, {"over-cap-comment", "post-review"})
+        # `auto-retry` (BE-19526): the round's relabel, which must fire runs, so
+        # never GITHUB_TOKEN. It checks out only this repo's pinned assets. So
+        # does `auto-rereview` (BE-20262), the relabel a dismissal schedules.
+        # `byok-comment` is `over-cap-comment`'s twin: checkout-free, comment only.
+        self.assertEqual(holders, {"over-cap-comment", "post-review", "dismiss-stale-approval", "round-cap",
+                                   "auto-retry", "auto-rereview", "byok-comment"})
+
+    def test_the_anthropic_key_reaches_only_the_gate_and_its_direct_cells(self):
+        # `gate` only resolves a presence boolean; the cells and the direct
+        # judge (`judge-direct`, never `consolidate` and its Cursor shell
+        # agent) are the consumers, and they hold a model key beside a PR
+        # checkout, so they must stay GitHub-hosted.
+        holders = {
+            name for name, body in self.jobs.items()
+            if any("secrets.ANTHROPIC_API_KEY" in l for l in code_lines(body))
+        }
+        # `axis-correctness` / `axis-conformance` (`axes_alongside_panel`) hand
+        # it on to cursor-axis-base.yml, whose only readers (`axis-probe`,
+        # `axis-direct`) are hard-pinned to ubuntu-latest there; they pass no
+        # `runs_on` (asserted in the runs_on test).
+        self.assertEqual(holders, {"gate", "review-anthropic-direct", "judge-direct",
+                                   "axis-correctness", "axis-conformance"})
+        for name in ("review-anthropic-direct", "judge-direct"):
+            runs_on = [l.strip() for l in self.jobs[name] if l.startswith("    runs-on:")]
+            self.assertEqual(runs_on, ["runs-on: ubuntu-latest"], name)
+        for name in ("axis-correctness", "axis-conformance"):
+            self.assertTrue(calls_a_workflow(self.jobs[name]), name)
+
+    def test_the_anthropic_cells_load_no_pr_authored_claude_config(self):
+        # `claude` runs with the PR checkout as cwd, so PR-authored
+        # `.claude/settings*.json` or `.mcp.json` could re-point the API key at
+        # another host. Pin both halves: no setting source is loaded, and the
+        # files are removed from the checkout before the agent runs.
+        body = code_lines(self.jobs["review-anthropic-direct"])
+        invocations = [l for l in body if "claude -p" in l]
+        self.assertEqual(len(invocations), 1, invocations)
+        for flag in ("--restricted", '--setting-sources ""'):
+            self.assertIn(flag, invocations[0])
+        self.assertTrue(
+            any("rm -rf" in l and "_pr/.claude" in l and "_pr/.mcp.json" in l for l in body),
+            "review-anthropic-direct no longer removes the PR's .claude/ and .mcp.json",
+        )
+
+    def test_the_anthropic_cells_keep_their_search_tools(self):
+        # On the pinned CLI `--bare` silently drops Grep and Glob from
+        # `--tools "Read,Grep,Glob"`, leaving Read alone: the agent could open
+        # files it already knows of but never search the checkout, which is
+        # the reason it reads the checkout at all. `--setting-sources ""` and
+        # the fresh CLAUDE_CONFIG_DIR already cover what `--bare` would skip.
+        body = code_lines(self.jobs["review-anthropic-direct"])
+        start = next(i for i, l in enumerate(body) if "claude -p" in l)
+        argv = []
+        for line in body[start:]:
+            argv.append(line)
+            if not line.rstrip().endswith("\\"):
+                break
+        argv = " ".join(argv)
+        self.assertNotIn("--bare", argv)
+        self.assertIn('--tools "Read,Grep,Glob"', argv)
+
+    def test_the_anthropic_cells_deny_proc_independently_of_restricted(self):
+        # ANTHROPIC_API_KEY is in the env of the process serving Read/Grep/Glob,
+        # so `/proc/self/environ` is the key. `--restricted` confines the file
+        # tools to the checkout; the deny rules are a second layer that holds
+        # even if a CLI bump loosens that flag, and the verify step fails the
+        # cell by name if the pinned CLI stops advertising any flag relied on.
+        body = code_lines(self.jobs["review-anthropic-direct"])
+        invocation = [l for l in body if "claude -p" in l]
+        self.assertEqual(len(invocation), 1, invocation)
+        start = body.index(invocation[0])
+        argv = []
+        for line in body[start:]:
+            argv.append(line)
+            if not line.rstrip().endswith("\\"):
+                break
+        argv = " ".join(argv)
+        self.assertIn('--disallowedTools "Read(//proc/**),Read(//sys/**)"', argv)
+        self.assertIn("--permission-prompts none", argv)
+        help_check = " ".join(body)
+        for flag in ("--restricted", "--disallowedTools", "--permission-prompts", "--setting-sources"):
+            self.assertRegex(help_check, rf"for flag in [^;]*{flag}\b", flag)
+
+    def test_only_credential_free_jobs_follow_the_runs_on_input(self):
+        # `runs_on` hands jobs to a caller-chosen pool where a prompt-injected
+        # model cell may have run. Anything holding the bot key, a write scope,
+        # the Slack token or the gate decisions must stay on GitHub-hosted
+        # ubuntu-latest, so a pool never meets a credential worth stealing.
+        routed, hosted = set(), set()
+        for name, body in self.jobs.items():
+            if calls_a_workflow(body):
+                # A called workflow's jobs pick their own runner; this one
+                # must not hand it the pool (axis-<name>'s `runs_on`).
+                self.assertFalse(any("inputs.runs_on" in l for l in code_lines(body)), name)
+                continue
+            runs_on = [l.strip() for l in body if l.startswith("    runs-on:")]
+            self.assertEqual(len(runs_on), 1, f"job `{name}` has no single runs-on")
+            if "inputs.runs_on" in runs_on[0]:
+                routed.add(name)
+            else:
+                self.assertEqual(runs_on[0], "runs-on: ubuntu-latest", name)
+                hosted.add(name)
+        self.assertEqual(routed, {"diff-size", "preflight", "review", "consolidate"})
+        for name in routed:
+            body = self.jobs[name]
+            self.assertFalse(references_bot_key(body), name)
+            self.assertFalse(
+                any("secrets." in l and "CURSOR_API_KEY" not in l for l in code_lines(body)),
+                f"job `{name}` follows runs_on but reads a secret other than CURSOR_API_KEY",
+            )
+            for scope, value in sorted((job_permissions(body) or {"": "missing"}).items()):
+                self.assertIn(value, READ_ONLY_VALUES, f"`{name}` grants `{scope}: {value}`")
 
     def test_consolidate_runs_the_judge_over_a_pr_checkout(self):
         # The premise of the whole split. If the judge ever stops running here
@@ -344,6 +459,85 @@ class WorkflowJobIsolationTest(unittest.TestCase):
         self.assertIn("actions/upload-artifact@", consolidate)
         self.assertIn("name: cursor-review-consolidated", post)
         self.assertIn("actions/download-artifact@", post)
+
+    def test_environment_is_declared_only_on_the_approver_token_jobs(self):
+        # approver_environment confines APPROVER_TOKEN to a base-branch-only
+        # environment. Declaring it on a PR-checkout job would hand that
+        # environment's secrets to a job running models over PR code.
+        token_jobs = sorted(
+            name
+            for name, body in self.jobs.items()
+            if any("secrets.APPROVER_TOKEN" in line for line in code_lines(body))
+        )
+        self.assertEqual(
+            token_jobs, ["approve-only", "approve-start-early", "auto-rereview", "auto-retry", "axes-closeout",
+                         "dismiss-stale-approval", "post-review"]
+        )
+        env_jobs = sorted(
+            name
+            for name, body in self.jobs.items()
+            if any(re.match(r"^    environment:", line) for line in code_lines(body))
+        )
+        # A job that calls a workflow cannot declare `environment:`; it passes
+        # `approver_environment` on, and cursor-approve.yml declares it (below).
+        called = [name for name in token_jobs if calls_a_workflow(self.jobs[name])]
+        self.assertEqual(called, ["approve-start-early"])
+        self.assertIn("      approver_environment: ${{ inputs.approver_environment }}",
+                      code_lines(self.jobs["approve-start-early"]))
+        self.assertEqual(env_jobs, [name for name in token_jobs if name not in called])
+        for name in env_jobs:
+            body = code_lines(self.jobs[name])
+            self.assertIn(ENVIRONMENT_LINE, body, name)
+            self.assertFalse(
+                checks_out_pr_repo(self.jobs[name]),
+                f"`{name}` declares the approver environment and checks out PR code",
+            )
+        approve = read_lines(APPROVE_WORKFLOW)
+        self.assertEqual(
+            [line for line in approve if re.match(r"^\s+environment:", line)],
+            [ENVIRONMENT_LINE],
+        )
+
+    def test_every_pr_checkout_pins_a_ref(self):
+        # Under pull_request_target actions/checkout defaults to the BASE
+        # branch, so a PR checkout with no `ref:` would review the wrong tree.
+        pinned = 0
+        for name, body in self.jobs.items():
+            for step in split_steps(body):
+                lines = outside_run_blocks(code_lines(step))
+                if not any(CHECKOUT.match(line) for line in lines):
+                    continue
+                if any(
+                    (m := REPOSITORY.match(line)) and scalar(m.group(1)) == ASSETS_REPO
+                    for line in lines
+                ):
+                    continue
+                refs = [line for line in lines if re.match(r"^\s+ref:\s*\S", line)]
+                self.assertTrue(refs, f"`{name}` checks out PR code with no `ref:`")
+                # The head SHA, not `refs/pull/<n>/merge`: that ref is mutable
+                # between jobs and absent on a conflicted PR.
+                self.assertEqual(
+                    [r.split("ref:", 1)[1].strip() for r in refs],
+                    ["${{ github.event.pull_request.head.sha }}"],
+                    name,
+                )
+                pinned += 1
+        self.assertGreaterEqual(pinned, 5)
+
+
+def read_lines(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read().split("\n")
+
+
+# Declared only under pull_request_target: any other event runs on the PR's
+# merge ref, which a base-branch-only deployment policy rejects.
+ENVIRONMENT_LINE = (
+    "    environment: ${{ github.event_name == 'pull_request_target'"
+    " && inputs.approver_environment || '' }}"
+)
+
+APPROVE_WORKFLOW = os.path.join(os.path.dirname(WORKFLOW), "cursor-approve.yml")
 
 
 if __name__ == "__main__":

@@ -17,8 +17,9 @@ list below — is the authority on the exact command; read the matching one for
 whatever you touched.
 
 ```bash
-# Python suites — agents-md-integrity, coderabbit-config, cursor-review, groom,
-# linear-ticket, public-repo-hygiene, refresh-reviewers, workflow-pins:
+# Python suites — agents-md-integrity, coderabbit-config, cursor-approve,
+# cursor-review, groom, linear-ticket, public-repo-hygiene, refresh-reviewers,
+# telemetry-cost-contract, workflow-pins:
 python3 -m unittest discover -s <dir>/tests -p 'test_*.py' -v
 # coderabbit-config first: pip install --require-hashes --only-binary=:all: -r <its requirements.txt>
 
@@ -49,6 +50,10 @@ anything there; `.github/workflows/` and `scripts/check-pr-size/` are the except
 - `.github/cursor-review/` — prompts + scripts behind `cursor-review.yml` (the
   multi-model panel + judge). `catalog-drift.py` reads the model pins *out of*
   `cursor-review.yml` — never duplicate that model list.
+- `.github/cursor-approve/` — the five axis prompts + `aggregate.py`, the pure
+  verdict aggregator behind `cursor-approve.yml`; it never writes to GitHub.
+  `context-proxy.py` is the read-only Linear/Notion/Slack MCP proxy the axes
+  query: it holds the tokens, and ONE guard function owns every network call.
 - `.github/agents-md-integrity/` + `.github/workflow-pins/` — the two self-checks:
   this AGENTS.md standard, and the lint forbidding a `default:` on `workflows_ref`,
   requiring the empty-ref guard at every checkout, and SHA-pinning every `uses:`.
@@ -74,7 +79,7 @@ anything there; `.github/workflows/` and `scripts/check-pr-size/` are the except
   v0 grades deterministically — **no LLM in the grading path; keep it that way**.
   v1 plans a split on `/derisk`, the ONLY place a model runs, and every floor it
   shows comes from v0's grader. A pr-derisk caller executes BOTH trees.
-- `scripts/{area-label,linear-ticket,check-pr-size}/` — logic behind those reusables.
+- `scripts/{area-label,linear-ticket,telemetry-cost-contract,check-pr-size}/` — logic behind those reusables.
 - `README.md` (public catalog) + `docs/callers/` (per-reusable setup guides) —
   keep both in sync when you add a workflow.
 

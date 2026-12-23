@@ -1,0 +1,1 @@
+PaymentRequiredError: Your subscription has expired. Update your billing details at https://cursor.com/dashboard to keep using the agent CLI.

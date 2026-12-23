@@ -3489,7 +3489,7 @@ class GuardCoverageTests(unittest.TestCase):
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "workflows")
         )
         seen = 0
-        for name in ("cursor-review.yml", "groom.yml", "agents-md-integrity.yml", "pr-size.yml"):
+        for name in ("cursor-review.yml", "groom.yml", "agents-md-integrity.yml", "pr-size.yml", "cursor-approve.yml"):
             with open(os.path.join(root, name), encoding="utf-8") as f:
                 lines = f.read().split("\n")
             # Counted through `ref_checkouts`, not a per-line `is_ref_use` scan:
@@ -3504,7 +3504,7 @@ class GuardCoverageTests(unittest.TestCase):
             self.assertEqual(cwp.find_unguarded_ref_checkouts(lines), [], name)
         self.assertEqual(
             seen,
-            18,
+            29,
             "expected the 12 guarded sites BE-5546 fixed + pr-size.yml's (BE-5858) "
             "+ cursor-review.yml's preflight (hard guard) site picked up merging "
             "main + cursor-review.yml's diff-size job's check-pr-size-tool "
@@ -3523,7 +3523,41 @@ class GuardCoverageTests(unittest.TestCase):
             "carries its own copy of the guard. The 18th is cursor-review.yml's "
             "`blocking-gate` job (BE-4691 restored the gate #31 dropped): it "
             "loads gate-unresolved.py from `workflows_ref` in its own job and "
-            "therefore carries its own copy of the guard too.",
+            "therefore carries its own copy of the guard too. The 19th is "
+            "cursor-review.yml's `dismiss-stale-approval` job (opt-in "
+            "auto-approve): it loads auto-approve.py from `workflows_ref` in its "
+            "own job and carries its own copy of the guard as well. The 20th is "
+            "cursor-review.yml's `round-cap` job (max_rounds): it loads "
+            "auto-approve.py from `workflows_ref` in its own job, ahead of the "
+            "panel, and carries its own copy of the guard too. The 21st is "
+            "cursor-approve.yml's single `approve` job, which loads aggregate.py, "
+            "card.py and auto-approve.py from `workflows_ref` and carries a "
+            "byte-identical copy of cursor-review.yml's guard. The 22nd is "
+            "cursor-review.yml's `auto-retry` job (BE-19526): the round's "
+            "relabel runs last, loads auto-approve.py from `workflows_ref` in "
+            "its own job, and carries its own copy of the guard. The 23rd is "
+            "cursor-review.yml's opt-in `review-openai-direct` job (BE-19639): "
+            "the direct-OpenAI cell loads its prompt, fence-diff.py and "
+            "review-output-mcp.py from `workflows_ref` in its own job and "
+            "carries its own copy of the guard. The 24th is its Anthropic twin, "
+            "`review-anthropic-direct` (BE-19913), which carries its own copy too. "
+            "The 25th is cursor-review.yml's opt-in `judge-direct` job (BE-19914): "
+            "the direct-Anthropic judge runs in its own job so ANTHROPIC_API_KEY "
+            "never reaches `consolidate`, loads its prompt and scripts from "
+            "`workflows_ref` and carries its own copy of the guard. "
+            "The 26th is cursor-review.yml's opt-in `auto-rereview` job (BE-20262): "
+            "the relabel a dismissal schedules loads auto-approve.py and card.py "
+            "from `workflows_ref` in its own job and carries its own copy of the guard. "
+            "The 27th is cursor-review.yml's opt-in `approve-only` job "
+            "(`approve_only_on_push`): the approver-only re-check loads "
+            "auto-approve.py and card.py from `workflows_ref` in its own job and "
+            "carries its own copy of the guard. "
+            "The 28th is cursor-review.yml's opt-in `axes-closeout` job "
+            "(`axes_alongside_panel`): it loads card.py from `workflows_ref` in "
+            "its own job and carries its own copy of the guard. "
+            "The 29th is cursor-review.yml's `limit-alert` job: it loads "
+            "limit-alert.py from `workflows_ref` in its own job, apart from the "
+            "judge, and carries its own copy of the guard.",
         )
 
     WORKFLOWS_DIR = os.path.normpath(
