@@ -3566,17 +3566,6 @@ def main():
         )
         finish_posted_review()
         return
-    # UNDER A THROTTLE, an UNKNOWN does not reach the fallback at all (BE-12691) — the
-    # branch below declines it — so this line would misreport what happens next. It
-    # stays for every other undecided cause (a 5xx, a dropped connection, a 408/425),
-    # where the fallback still goes out with nothing tagged.
-    if landed is None and not is_throttle(result):
-        print(
-            "Review: could not confirm whether the first POST landed (review list "
-            "unreadable) — posting the fallback with no finding tagged [post-failed].",
-            file=sys.stderr,
-        )
-
     # Fallback: same findings without inline anchors. Typical cause is line
     # numbers that fall outside the diff context — often the model picked
     # a line near the change but not on the change.
@@ -3731,9 +3720,11 @@ def main():
     # The fallback is a SECOND WRITE on the token GitHub just throttled, and the two
     # answers still on the table need opposite treatment (BE-12691). `landed is True`
     # returned above, so this is UNKNOWN or confirmed-ABSENT.
-    if is_throttle(result):
+    if landed is None or is_throttle(result):
         if landed is None:
-            # Fail closed. A throttle can be raised on a request the API went on to
+            # Fail closed. An UNKNOWN (throttled or not: a 502 can follow a committed
+            # write, and the fallback body differs, so its identity check could not
+            # recognise the first review) means a throttle can be raised on a request the API went on to
             # SERVE, the read that would have told us was itself throttled, and a
             # review posted twice cannot be un-posted — so the unverified write is the
             # one thing not to do. The findings still reach the job summary, and

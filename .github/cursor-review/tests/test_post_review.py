@@ -1451,28 +1451,26 @@ class FirstReviewConfirmationTest(unittest.TestCase):
                 ledger = ledger_from_posted_body(posted[1]["body"])
                 self.assertEqual(ledger["post_failed_count"], len(self.ANCHORED))
 
-    def test_an_unreadable_review_list_posts_the_fallback_untagged(self):
-        """UNKNOWN is neither of the other two. The findings still reach the ledger —
-        losing them is never the answer — but as `[unanchorable]`, the conservative
-        reading, because `lost_to_fallback` is a claim and nothing here supports it."""
-        stderr_buf = io.StringIO()
-        with contextlib.redirect_stderr(stderr_buf):
-            posted = EndToEndPostTest().run_main(
-                self.ANCHORED,
-                post_returncode=1,
-                stderr="gh: Bad Gateway (HTTP 502)",
-                list_returncode=1,
-            )
-        self.assertEqual(len(posted), 2, "the fallback still posts")
-        fallback = posted[1]["body"]
-        self.assertIn(PR.BODY_ONLY_SENTINEL_PREFIX, fallback, "the findings still reach it")
-        ledger = ledger_from_posted_body(fallback)
-        self.assertEqual(ledger["entry_count"], len(self.ANCHORED))
-        for entry in ledger["entries"]:
-            self.assertNotIn("lost_to_fallback", entry)
-        self.assertEqual(ledger["post_failed_count"], 0)
-        self.assertEqual(ledger["unanchorable_count"], len(self.ANCHORED))
-        self.assertIn("could not confirm whether the first POST landed", stderr_buf.getvalue())
+    def test_an_unreadable_review_list_declines_the_fallback(self):
+        """UNKNOWN fails closed for every cause, not only a throttle: a 502 can follow a
+        committed write and the fallback body differs, so its identity check could not
+        recognise the first review. Findings go to the job summary, nothing is reposted."""
+        outputs, summaries, notes = {}, [], []
+        driver = EndToEndPostTest()
+        posted = driver.run_main(
+            self.ANCHORED,
+            post_returncode=1,
+            stderr="gh: Bad Gateway (HTTP 502)",
+            list_returncode=1,
+            outputs=outputs,
+            summaries=summaries,
+            notes=notes,
+        )
+        self.assertEqual(len(posted), 1, "no second write went out")
+        self.assertEqual(outputs["delivered"], "false")
+        self.assertEqual(len(summaries), 1)
+        self.assertIn(PR.POST_UNCONFIRMED_SUMMARY_NOTE, notes)
+        self.assertEqual(driver.exit_code, 1)
 
     def test_a_transport_error_with_no_http_status_goes_through_the_read(self):
         """No status at all is UNDECIDED, not "not a 4xx we recognize" — a connection
@@ -2097,31 +2095,26 @@ class ReadOnlyGuardExcludesThrottlesTest(unittest.TestCase):
         )
         self.assertEqual(driver.exit_code, 1, "an unverified write is not a green step")
 
-    def test_an_unknown_read_that_is_not_a_throttle_still_posts_the_fallback(self):
-        """The other side of the decline: only a THROTTLE withholds the fallback.
-
-        A 5xx, a dropped connection, a 408 or a 425 can also leave the write undecided,
-        but none of them says a rate window is closed and none of them is evidence the
-        first request was served — so the pre-BE-12691 behaviour stands: post the
-        fallback, and tag nothing `lost_to_fallback`, since that flag asserts the first
-        review is ABSENT and a read that failed supports no such claim (BE-4785).
-        """
-        calls, sleeps = [], []
-        posted = EndToEndPostTest().run_main(
+    def test_an_unknown_read_that_is_not_a_throttle_also_declines_the_fallback(self):
+        """A 5xx with an unreadable list is as undecided as a throttle: no second write."""
+        calls, sleeps, outputs, notes = [], [], {}, []
+        driver = EndToEndPostTest()
+        posted = driver.run_main(
             self.ANCHORED,
             post_returncode=1,
             stderr="gh: Server Error (HTTP 500)",
             list_returncode=1,
             list_calls=calls,
             sleeps=sleeps,
+            outputs=outputs,
+            notes=notes,
         )
-        self.assertEqual(calls, [("o/r", "1"), ("o/r", "1")])
+        self.assertEqual(calls, [("o/r", "1")])
         self.assertEqual(sleeps, [], "nothing here is a throttle, so nothing waits")
-        self.assertEqual(len(posted), 2, "undecided-but-unthrottled posts the fallback")
-        ledger = ledger_from_posted_body(posted[1]["body"])
-        for entry in ledger["entries"]:
-            self.assertNotIn("lost_to_fallback", entry)
-
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(outputs["delivered"], "false")
+        self.assertIn(PR.POST_UNCONFIRMED_SUMMARY_NOTE, notes)
+        self.assertEqual(driver.exit_code, 1)
 
     def test_gh_status_is_read_out_of_every_rendering_gh_uses(self):
         """One status parser, three renderings, and the LAST one wins.
