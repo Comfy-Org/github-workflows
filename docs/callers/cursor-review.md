@@ -672,22 +672,20 @@ supersession shape below before you reach for either to clear one.
 
 The remaining shapes to expect before you require it:
 
-* **A cancelled run passes only if the PR head has moved.** The job still
-  runs on a cancelled run (`always()`): GitHub counts a *skipped* required
-  check as passing, and a cancel is not always a supersede — a manual cancel
-  from the UI, the API or `gh run cancel` has no replacement run, and a
-  same-SHA replacement can decline to review (the label removed,
-  `skip-cursor-review` added). So on a cancelled run it first re-reads the
-  PR's live head. If a newer push moved it past the SHA this run was
-  reviewing, the check passes without judging: it sits on a head nobody can
-  merge, and required checks are read on the new head. If the head did **not** move, or
-  cannot be read, the check fails — re-run the workflow or re-apply the
-  review label. That includes a same-SHA re-trigger under `cancel-in-progress`
-  (re-applying the label while a panel is running): the cancelled run goes
-  red on that SHA, and the replacement run's later Panel integrity result is
-  the one to read. A decision job that **failed** or timed out on a run that
-  was not cancelled still fails the check through the guard. The Blocking gate
-  is separate and still goes red on cancellation.
+* **A cancelled run concludes `cancelled`, not red.** Your per-PR
+  `cancel-in-progress` group cancels runs on every push and label toggle, and
+  a cancelled run's panel never finished, so there is nothing to judge: the
+  job is `!cancelled()`, and GitHub reports it `cancelled` like every other
+  unstarted job in that run. That is grey, not a failure — and it is **not**
+  a passing conclusion for a required check (only success, neutral and
+  skipped are), so a manual cancel from the UI, the API or `gh run cancel`
+  with no replacement run still leaves that head without a green Panel
+  integrity: re-run the workflow or re-apply the review label. On a same-SHA
+  re-trigger (re-applying the label while a panel is running) the
+  replacement run's later result is the one to read. A decision job that
+  **failed** or timed out on a run that was not cancelled still fails the
+  check through the guard. The Blocking gate is separate and still goes red
+  on cancellation.
 * **Do not require a leg check instead.** A panel cell's context name carries
   the model id (`edge-case (kimi-k3-max)`), so it changes whenever the panel
   list does — and a required check whose name no longer exists blocks every PR

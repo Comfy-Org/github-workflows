@@ -39,6 +39,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.parse
 
 import lib
@@ -104,6 +105,14 @@ def summary(msg: str) -> None:
         return
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(msg + "\n")
+
+
+STATUS_PUBLISH_ATTEMPTS = 3
+
+
+def _is_transient(stderr: str | None) -> bool:
+    text = stderr or ""
+    return any(f"HTTP {code}" in text for code in (500, 502, 503, 504))
 
 
 # ── GitHub via gh ───────────────────────────────────────────────────────────────────────
@@ -182,13 +191,21 @@ class GitHub:
                        *, critical: bool = False) -> bool:
         """Publish the commit status. A TERMINAL write is critical=True: if it fails, the old
         status stays as the required context, matching linear-ticket's identical write."""
-        result = self._run([
+        args = [
             "--method", "POST", f"/repos/{self.repo}/statuses/{sha}",
             "-f", f"state={state}",
             "-f", f"context={lib.CONTEXT}",
             "-f", f"description={description[:140]}",
             "-f", f"target_url={target_url}",
-        ])
+        ]
+        # The POST is idempotent (same sha/context/state). Retry transient GitHub 5xx so one
+        # blip (observed: HTTP 502 failing a soft-fail run) does not fail the job.
+        for attempt in range(STATUS_PUBLISH_ATTEMPTS):
+            result = self._run(args)
+            if result.returncode == 0 or not _is_transient(result.stderr):
+                break
+            if attempt + 1 < STATUS_PUBLISH_ATTEMPTS:
+                time.sleep(2 ** attempt)
         if result.returncode != 0:
             emit = error if critical else warning
             emit(f"Failed to publish '{state}' status on {sha}: {result.stderr.strip()}")

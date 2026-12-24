@@ -479,5 +479,42 @@ class WholePrDiffDecoding(unittest.TestCase):
         self.assertIsNone(self._github(b"").pull_request_diff(17))
 
 
+
+class PublishStatusRetry(unittest.TestCase):
+    class Proc:
+        def __init__(self, rc, err=""):
+            self.returncode, self.stderr = rc, err
+
+    def _gh(self, results):
+        github = validate.GitHub("Comfy-Org/example")
+        calls = []
+        def run(args, stdin=None):
+            calls.append(args)
+            return results[min(len(calls) - 1, len(results) - 1)]
+        github._run = run
+        return github, calls
+
+    def setUp(self):
+        self._sleep = validate.time.sleep
+        validate.time.sleep = lambda s: None
+
+    def tearDown(self):
+        validate.time.sleep = self._sleep
+
+    def test_transient_502_is_retried_then_succeeds(self):
+        gh, calls = self._gh([self.Proc(1, "gh: Server Error (HTTP 502)"), self.Proc(0)])
+        self.assertTrue(gh.publish_status("sha", "success", "d", "u"))
+        self.assertEqual(len(calls), 2)
+
+    def test_persistent_5xx_gives_up_after_bounded_attempts(self):
+        gh, calls = self._gh([self.Proc(1, "HTTP 503")])
+        self.assertFalse(gh.publish_status("sha", "success", "d", "u"))
+        self.assertEqual(len(calls), validate.STATUS_PUBLISH_ATTEMPTS)
+
+    def test_non_transient_error_is_not_retried(self):
+        gh, calls = self._gh([self.Proc(1, "HTTP 403 forbidden")])
+        self.assertFalse(gh.publish_status("sha", "success", "d", "u"))
+        self.assertEqual(len(calls), 1)
+
 if __name__ == "__main__":
     unittest.main()

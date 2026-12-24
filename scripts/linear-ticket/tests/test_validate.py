@@ -394,5 +394,95 @@ class BranchProtectionLookup(unittest.TestCase):
         self.assertIsNone(github.branch_is_protected("main"))
 
 
+
+class ResolveFake:
+    """Minimal GitHub fake for PR resolution: a map of PR number -> state (None = unreadable)
+    plus the commit->PR association list. Anything past resolution is a test failure."""
+    repo = "Comfy-Org/example"
+
+    def __init__(self, states, assoc=None):
+        self.states = states
+        self.assoc = assoc or []
+        self.statuses = []
+        self.comments = []
+
+    def get(self, path, *, paginate=False):
+        if path.endswith("/commits/abc123/pulls"):
+            return self.assoc
+        number = int(path.rsplit("/", 1)[1])
+        state = self.states.get(number)
+        return None if state is None else {"number": number, "state": state}
+
+    def publish_status(self, *args, **kwargs):
+        self.statuses.append(args)
+        return True
+
+    def upsert_marker_comment(self, pr, body):
+        self.comments.append(pr)
+
+
+class PrResolution(unittest.TestCase):
+    def run_with(self, github, pull_requests):
+        validator = validate.Validator(github, "token", [], True, True, False, "run-url")
+        validator._query_attachments = lambda _url: self.fail("Linear must not be queried")
+        ev = {"workflow_run": {"event": "pull_request", "head_sha": "abc123",
+                               "pull_requests": pull_requests}}
+        with mock.patch.object(validate, "summary"):
+            return validator, validator._resolve_pr(ev, "abc123")
+
+    def assert_nothing_published(self, github):
+        self.assertEqual(github.statuses, [])
+        self.assertEqual(github.comments, [])
+
+    def test_single_open_pr_resolves(self):
+        _, result = self.run_with(ResolveFake({17: "open"}), [{"number": 17}])
+        self.assertEqual(result, (17, 0))
+
+    def test_already_merged_pr_is_a_noop_success(self):
+        github = ResolveFake({17: "closed"})
+        _, result = self.run_with(github, [{"number": 17}])
+        self.assertEqual(result, (None, 0))
+        self.assert_nothing_published(github)
+
+    def test_run_exits_zero_without_publishing_when_pr_already_merged(self):
+        github = ResolveFake({17: "closed"})
+        validator = validate.Validator(github, "token", [], True, True, False, "run-url")
+        validator._query_attachments = lambda _url: self.fail("Linear must not be queried")
+        with mock.patch.object(validate, "summary"):
+            self.assertEqual(validator.run(event()), 0)
+        self.assert_nothing_published(github)
+
+    def test_fork_fallback_sees_merged_pr_via_commit_association(self):
+        assoc = [{"number": 17, "state": "closed",
+                  "base": {"repo": {"full_name": "Comfy-Org/example"}}}]
+        _, result = self.run_with(ResolveFake({17: "closed"}, assoc), [])
+        self.assertEqual(result, (None, 0))
+
+    def test_fork_fallback_ignores_prs_into_other_repos(self):
+        assoc = [{"number": 17, "state": "closed",
+                  "base": {"repo": {"full_name": "someone/fork"}}}]
+        _, result = self.run_with(ResolveFake({17: "closed"}, assoc), [])
+        self.assertEqual(result, (None, 1))
+
+    def test_unreadable_candidate_still_fails_closed(self):
+        _, result = self.run_with(ResolveFake({17: "closed", 18: None}),
+                                  [{"number": 17}, {"number": 18}])
+        self.assertEqual(result, (None, 1))
+
+    def test_more_than_one_open_pr_is_still_ambiguous(self):
+        _, result = self.run_with(ResolveFake({17: "open", 18: "open"}),
+                                  [{"number": 17}, {"number": 18}])
+        self.assertEqual(result, (None, 1))
+
+    def test_open_pr_wins_over_a_closed_sibling(self):
+        _, result = self.run_with(ResolveFake({17: "closed", 18: "open"}),
+                                  [{"number": 17}, {"number": 18}])
+        self.assertEqual(result, (18, 0))
+
+    def test_no_associated_pr_still_fails(self):
+        _, result = self.run_with(ResolveFake({}), [])
+        self.assertEqual(result, (None, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
