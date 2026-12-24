@@ -507,8 +507,10 @@ def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.Comple
             )
         if landed is None:
             # Neither present nor confirmed absent: this attempt may still have
-            # landed, whatever a later attempt reports.
+            # landed. A second write now could duplicate a review nobody can un-post,
+            # so stop here and let the caller's fail-closed path report it.
             earlier_unconfirmed = True
+            break
         delay = POST_REVIEW_RETRY_DELAYS_SECONDS[
             min(attempt - 1, len(POST_REVIEW_RETRY_DELAYS_SECONDS) - 1)
         ]
@@ -522,6 +524,9 @@ def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.Comple
             file=sys.stderr,
         )
         time.sleep(delay)
+        if time.monotonic() - started >= POST_REVIEW_RETRY_BUDGET_SECONDS:
+            # The sleep overran: the budget is spent, so no further POST starts.
+            break
         attempt += 1
         result = _gh_post_review_once(repo, pr_number, payload)
     if result.returncode != 0 and earlier_unconfirmed:
@@ -1511,7 +1516,9 @@ def post_or_degrade(
     if result.returncode == 0:
         report_posted()
         return True
-    if is_read_only_token_error(result):
+    if is_read_only_token_error(result) and not getattr(
+        result, "earlier_attempt_unconfirmed", False
+    ):
         print(
             f"{context}: token is read-only — writing the review to the job "
             "summary instead of the PR.",
@@ -3446,7 +3453,9 @@ def main():
 
     # A read-only token rejects any write, so the inline-less fallback below
     # would fail the same way — degrade straight to the job summary instead.
-    if is_read_only_token_error(result):
+    if is_read_only_token_error(result) and not getattr(
+        result, "earlier_attempt_unconfirmed", False
+    ):
         print(
             "Review: token is read-only — writing the review to the job "
             "summary instead of the PR.",

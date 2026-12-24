@@ -2975,21 +2975,40 @@ class PostTimeoutTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("timed out", result.stderr)
 
-    def test_a_later_422_keeps_an_earlier_unconfirmed_attempt_undecided(self):
-        """First POST 5xx with an unreadable confirmation, retry 422: the 422 rejects
-        only the retry, so the result must still count as possibly landed."""
+    def test_an_unreadable_confirmation_stops_the_retry_and_stays_undecided(self):
+        """First POST 5xx with an unreadable confirmation: a second POST could
+        duplicate a review that did land, so none is sent and the result still
+        counts as possibly landed."""
         def cp(rc, out="", err=""):
             return subprocess.CompletedProcess(["gh"], rc, out, err)
         first = cp(1, "HTTP/2.0 502 Bad Gateway\r\n\r\n", "gh: HTTP 502")
-        second = cp(1, "HTTP/2.0 422 Unprocessable\r\n\r\n", "gh: HTTP 422")
         with mock.patch.object(
-            PR, "_gh_post_review_once", side_effect=[first, second]
-        ), mock.patch.object(PR, "confirm_landed", return_value=None), mock.patch.object(
-            PR.time, "sleep"
-        ):
+            PR, "_gh_post_review_once", side_effect=[first]
+        ) as once, mock.patch.object(PR, "confirm_landed", return_value=None), \
+                mock.patch.object(PR.time, "sleep") as sleep_mock:
             result = PR.gh_post_review("o/r", "1", "{}")
-        self.assertEqual(PR.gh_http_status(result), 422)
+        self.assertEqual(once.call_count, 1, "no second write while delivery is unknown")
+        sleep_mock.assert_not_called()
+        self.assertEqual(PR.gh_http_status(result), 502)
         self.assertTrue(PR.post_may_have_landed(result))
+
+    def test_a_sleep_that_overruns_the_budget_starts_no_further_post(self):
+        def cp(rc, out="", err=""):
+            return subprocess.CompletedProcess(["gh"], rc, out, err)
+        first = cp(1, "HTTP/2.0 502 Bad Gateway\r\n\r\n", "gh: HTTP 502")
+        clock = [0.0]
+
+        def oversleep(_seconds):
+            clock[0] += PR.POST_REVIEW_RETRY_BUDGET_SECONDS
+
+        with mock.patch.object(
+            PR, "_gh_post_review_once", side_effect=[first, first]
+        ) as once, mock.patch.object(PR, "confirm_landed", return_value=False), \
+                mock.patch.object(PR.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(PR.time, "sleep", side_effect=oversleep):
+            result = PR.gh_post_review("o/r", "1", "{}")
+        self.assertEqual(once.call_count, 1, "the overrun sleep ends the retries")
+        self.assertNotEqual(result.returncode, 0)
 
     def test_a_timeout_that_captured_output_decodes_it_instead_of_carrying_bytes(self):
         """`TimeoutExpired.stdout` is the RAW BYTES the pipe had buffered even under
