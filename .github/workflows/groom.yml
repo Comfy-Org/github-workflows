@@ -1688,10 +1688,11 @@ jobs:
           # silently discarded the finder's real candidates. The diagnostics upload
           # below is `if: always()` so it still survives this failure.
           if [ "$STATUS" -ne 0 ]; then
-            if [ -s "$FINDER_OUT" ] && jq -e '
-              type == "object"
-              and (.findings | type == "array")
-              and (.stop_reason | IN("inspection-complete", "inspection-call-limit"))
+            if [ -s "$FINDER_OUT" ] && jq -es '
+              length == 1
+              and (.[0] | type == "object"
+                and (.findings | type == "array")
+                and (.stop_reason | IN("inspection-complete", "inspection-call-limit")))
             ' "$FINDER_OUT" >/dev/null 2>&1; then
               echo "::warning::claude exited $STATUS after producing a complete finder handoff; preserving it for independent verification."
               STATUS=0
@@ -1813,10 +1814,11 @@ jobs:
             echo "::error::Finder did not produce valid JSON at $FINDER_OUT."
             exit 1
           fi
-          if ! jq -e '
-            type == "object"
-            and (.findings | type == "array")
-            and (.stop_reason | IN("inspection-complete", "inspection-call-limit"))
+          if ! jq -es '
+            length == 1
+            and (.[0] | type == "object"
+              and (.findings | type == "array")
+              and (.stop_reason | IN("inspection-complete", "inspection-call-limit")))
           ' "$FINDER_OUT" >/dev/null; then
             echo "::error::Finder output is missing a valid findings array or stop_reason."
             exit 1

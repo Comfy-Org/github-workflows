@@ -65,6 +65,12 @@ class TestFinderBounds(unittest.TestCase):
             WORKFLOW,
         )
 
+    def test_finder_handoff_must_be_exactly_one_json_object(self):
+        # `jq -e` accepts a document stream; slurp and require length == 1.
+        self.assertNotIn("jq -e '\n            type == \"object\"", WORKFLOW)
+        self.assertEqual(WORKFLOW.count("jq -es '\n"), WORKFLOW.count("length == 1\n"))
+        self.assertGreaterEqual(WORKFLOW.count("length == 1\n"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
