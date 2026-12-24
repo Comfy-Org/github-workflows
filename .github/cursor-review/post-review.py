@@ -475,6 +475,7 @@ def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.Comple
     started = time.monotonic()
     result = _gh_post_review_once(repo, pr_number, payload)
     attempt = 1
+    earlier_unconfirmed = False
     while (
         result.returncode != 0
         and _is_retryable_delivery_failure(result)
@@ -504,6 +505,10 @@ def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.Comple
             return subprocess.CompletedProcess(
                 args=result.args, returncode=0, stdout=result.stdout, stderr=result.stderr
             )
+        if landed is None:
+            # Neither present nor confirmed absent: this attempt may still have
+            # landed, whatever a later attempt reports.
+            earlier_unconfirmed = True
         delay = POST_REVIEW_RETRY_DELAYS_SECONDS[
             min(attempt - 1, len(POST_REVIEW_RETRY_DELAYS_SECONDS) - 1)
         ]
@@ -519,6 +524,10 @@ def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.Comple
         time.sleep(delay)
         attempt += 1
         result = _gh_post_review_once(repo, pr_number, payload)
+    if result.returncode != 0 and earlier_unconfirmed:
+        # A later 422 rejects only that retry; it says nothing about the earlier
+        # attempt whose outcome stayed unknown (read by post_may_have_landed).
+        result.earlier_attempt_unconfirmed = True
     if result.returncode != 0 and attempt > 1:
         print(
             f"Review: delivery failed after {attempt} attempts, last status "
@@ -1088,6 +1097,8 @@ def post_may_have_landed(result: subprocess.CompletedProcess) -> bool:
     no-inline branch and post_or_degrade used to skip it entirely, which reported
     `posted=false` for a review that was on the PR the whole time (BE-12612).
     """
+    if getattr(result, "earlier_attempt_unconfirmed", False):
+        return True
     status = gh_http_status(result)
     return not (
         status is not None

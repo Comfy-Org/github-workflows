@@ -2975,6 +2975,22 @@ class PostTimeoutTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("timed out", result.stderr)
 
+    def test_a_later_422_keeps_an_earlier_unconfirmed_attempt_undecided(self):
+        """First POST 5xx with an unreadable confirmation, retry 422: the 422 rejects
+        only the retry, so the result must still count as possibly landed."""
+        def cp(rc, out="", err=""):
+            return subprocess.CompletedProcess(["gh"], rc, out, err)
+        first = cp(1, "HTTP/2.0 502 Bad Gateway\r\n\r\n", "gh: HTTP 502")
+        second = cp(1, "HTTP/2.0 422 Unprocessable\r\n\r\n", "gh: HTTP 422")
+        with mock.patch.object(
+            PR, "_gh_post_review_once", side_effect=[first, second]
+        ), mock.patch.object(PR, "confirm_landed", return_value=None), mock.patch.object(
+            PR.time, "sleep"
+        ):
+            result = PR.gh_post_review("o/r", "1", "{}")
+        self.assertEqual(PR.gh_http_status(result), 422)
+        self.assertTrue(PR.post_may_have_landed(result))
+
     def test_a_timeout_that_captured_output_decodes_it_instead_of_carrying_bytes(self):
         """`TimeoutExpired.stdout` is the RAW BYTES the pipe had buffered even under
         `text=True` — CPython decodes only when the child exits normally. Carrying that
