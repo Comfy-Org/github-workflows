@@ -1419,6 +1419,13 @@ jobs:
           }
           with open(os.path.join(os.environ["GROOM_ASSETS"], "finder.md"), encoding="utf-8") as f:
               brief = f.read()
+          # workflows_ref can pin an older brief independently of this workflow.
+          # Reject incompatible assets before paying for an unusable handoff.
+          if not all(field in brief for field in ('"stop_reason"', 'inspection-complete', 'inspection-call-limit')):
+              raise SystemExit(
+                  "::error::The finder brief lacks the stop_reason contract. "
+                  "Remove workflows_ref or pin it to the workflow revision."
+              )
           for k, v in subs.items():
               brief = brief.replace(k, v)
           # Path scoping (BE-4757): hand the finder the CONCRETE in-scope file
@@ -3091,7 +3098,10 @@ jobs:
               and .status == "bail"
               and (.summary | type == "string" and length > 0)
             ' "$BUILDER_OUT" >/dev/null 2>&1 \
-              && test -z "$(git status --short)"; then
+              && [ -d "$GROOM_CLONE/.git" ] \
+              && changes=$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+                git -c safe.directory="$GROOM_CLONE" -C "$GROOM_CLONE" status --porcelain --untracked-files=normal) \
+              && [ -z "$changes" ]; then
               echo "::warning::claude exited $STATUS after producing a complete control file; preserving the clean bail-out for issue filing."
               STATUS=0
             else

@@ -1,5 +1,7 @@
 import pathlib
 import re
+import subprocess
+import tempfile
 import unittest
 
 
@@ -12,11 +14,11 @@ class TestBuilderBounds(unittest.TestCase):
     @staticmethod
     def builder_step():
         match = re.search(
-            r"(?ms)^      - name: Run builder\n(?P<body>.*?)^      - name: Upload agent execution log\n",
+            r"(?ms)^      - name: Run builder\n(?P<body>.*?)(?=^      - )",
             WORKFLOW,
         )
         if match is None:
-            raise AssertionError("groom.yml has no Run builder step followed by Upload agent execution log")
+            raise AssertionError("groom.yml has no Run builder step")
         return match.group("body")
 
     def test_brief_requires_a_bounded_feasibility_decision_before_edits(self):
@@ -30,15 +32,40 @@ class TestBuilderBounds(unittest.TestCase):
         )
 
     def test_complete_clean_bail_survives_a_late_cli_failure(self):
-        builder_step = self.builder_step()
-        self.assertIn('if [ -s "$BUILDER_OUT" ] && jq -e', builder_step)
-        self.assertIn('.status == "bail"', builder_step)
-        self.assertIn('test -z "$(git status --short)"', builder_step)
-        self.assertIn("preserving the clean bail-out for issue filing", builder_step)
-        self.assertRegex(
-            builder_step,
-            r'(?s)preserving the clean bail-out for issue filing\."\n\s+STATUS=0\n\s+else',
-        )
+        step = self.builder_step()
+        recovery = step[step.index('if [ "$STATUS" -ne 0 ]; then'):]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            clone = root / "repo"
+            control = root / "control.json"
+            control.write_text('{"status":"bail","summary":"too broad"}', encoding="utf-8")
+
+            def run_recovery(expected):
+                result = subprocess.run(
+                    ["bash", "-uc", 'STATUS=17; IDX=0; GROOM_CLONE=$1; BUILDER_OUT=$2\n' + recovery,
+                     "builder", str(clone), str(control)],
+                    cwd=root, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+            with self.subTest("missing checkout"):
+                run_recovery(17)
+            (clone / ".git").mkdir(parents=True)
+            with self.subTest("git status fails"):
+                run_recovery(17)
+            subprocess.run(["git", "init", "-q", str(clone)], check=True)
+            with self.subTest("clean checkout"):
+                run_recovery(0)
+            with self.subTest("partial patch control"):
+                control.write_text('{"status":"patched","summary":"partial"}', encoding="utf-8")
+                run_recovery(17)
+            control.write_text('{"status":"bail","summary":"too broad"}', encoding="utf-8")
+            (clone / "partial").write_text("unfinished", encoding="utf-8")
+            with self.subTest("untracked edit"):
+                run_recovery(17)
+            subprocess.run(["git", "-C", str(clone), "add", "partial"], check=True)
+            with self.subTest("staged edit"):
+                run_recovery(17)
 
 
 if __name__ == "__main__":

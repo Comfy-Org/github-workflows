@@ -1,5 +1,6 @@
 import pathlib
 import re
+import textwrap
 import unittest
 
 
@@ -12,11 +13,11 @@ class TestFinderBounds(unittest.TestCase):
     @staticmethod
     def finder_step():
         match = re.search(
-            r"(?ms)^      - name: Run finder\n(?P<body>.*?)^      - name: Upload agent execution log\n",
+            r"(?ms)^      - name: Run finder\n(?P<body>.*?)(?=^      - )",
             WORKFLOW,
         )
         if match is None:
-            raise AssertionError("groom.yml has no Run finder step followed by Upload agent execution log")
+            raise AssertionError("groom.yml has no Run finder step")
         return match.group("body")
 
     def test_finder_cli_has_turn_and_dollar_caps(self):
@@ -44,7 +45,19 @@ class TestFinderBounds(unittest.TestCase):
         self.assertIn('if [ -s "$FINDER_OUT" ] && jq -e', finder_step)
         self.assertIn('(.stop_reason | IN("inspection-complete", "inspection-call-limit"))', finder_step)
         self.assertIn("preserving it for independent verification", finder_step)
-        self.assertIn("STATUS=0", finder_step)
+        self.assertRegex(
+            finder_step,
+            r'preserving it for independent verification\."\s+STATUS=0\s+else',
+        )
+
+    def test_incompatible_brief_stops_before_the_billed_step(self):
+        render = WORKFLOW.split('with open(os.path.join(os.environ["GROOM_ASSETS"], "finder.md")', 1)[1]
+        guard = render.split("for k, v in subs.items():", 1)[0]
+        check = textwrap.dedent(guard.split("brief = f.read()", 1)[1])
+        with self.assertRaisesRegex(SystemExit, "stop_reason"):
+            exec(check, {"brief": '{"findings":[]}'})
+        exec(check, {"brief": FINDER_BRIEF})
+        self.assertIn("      - name: Run finder", render)
 
     def test_zero_at_call_limit_is_not_reported_as_clean(self):
         self.assertIn(
