@@ -16,9 +16,10 @@ class FakeGitHub:
     repo = "Comfy-Org/example"
 
     def __init__(self, protected, changed_files=None, changed_files_error=None,
-                 declared_changed_files=None, head_ref="feature/be-123"):
+                 declared_changed_files=None, head_ref="feature/be-123", body=""):
         self.protected = protected
         self.head_ref = head_ref
+        self.body = body
         self.current_base = "release/next"
         self.statuses = []
         self.deleted_comments = []
@@ -37,7 +38,7 @@ class FakeGitHub:
                 "head": {"sha": "abc123", "ref": self.head_ref},
                 "base": {"ref": "release/next"},
                 "title": "Change something",
-                "body": "",
+                "body": self.body,
                 "labels": [],
                 "user": {"login": "octocat"},
             }
@@ -112,6 +113,22 @@ class ProtectedBaseBranch(unittest.TestCase):
         self.assertEqual(queries, ["https://github.com/Comfy-Org/example/pull/17"])
         self.assertEqual([status[1] for status in github.statuses], ["pending", "success"])
         self.assertIn("BE-123", github.statuses[-1][2])
+
+    def test_screenshot_alone_still_fails_without_searching_for_issues(self):
+        github = FakeGitHub(
+            protected=True,
+            head_ref="feature/sidebar",
+            body="![before](https://example.com/files/abcdef12-5678-4abc-99ab-0123456789ab)",
+        )
+        validator = self.validator(github)
+        validator._query_attachments = lambda _url: ([], False)
+
+        with mock.patch.object(validate, "linear_post") as diagnostic:
+            self.assertEqual(validator.run(event()), 1)
+
+        diagnostic.assert_not_called()
+        self.assertEqual(github.statuses[-1][1], "failure")
+        self.assertIn("no_candidate", github.comments[-1][1])
 
     def test_unknown_protection_state_fails_closed_without_querying_linear(self):
         github = FakeGitHub(protected=None)
