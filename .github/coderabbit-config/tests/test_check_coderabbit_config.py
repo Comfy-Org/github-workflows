@@ -1218,7 +1218,8 @@ class OpennessTest(unittest.TestCase):
         #    Except the arrays listed here, which declare no `maxItems` at all and
         #    are what the checker's rejecting-only second pass exists for. The
         #    set went 1 -> 9 with #467's refresh, which closed the item objects
-        #    of eight more uncapped arrays.
+        #    of eight more uncapped arrays, and 9 -> 10 with #493's, which
+        #    dropped the 20-item cap on `knowledge_base.linked_repositories`.
         uncapped = {
             "$.properties.reviews.properties.auto_approvals.properties.overrides",
             "$.properties.reviews.properties.path_instructions",
@@ -1229,6 +1230,7 @@ class OpennessTest(unittest.TestCase):
             "$.properties.code_generation.properties.unit_tests.properties.path_instructions",
             "$.properties.issue_enrichment.properties.labeling.properties.labeling_instructions",
             "$.properties.knowledge_base.properties.code_guidelines.properties.filePatterns",
+            "$.properties.knowledge_base.properties.linked_repositories",
         }
         arrays = [x for x in arrays_over_closed if isinstance(x, tuple)]
         self.assertEqual(

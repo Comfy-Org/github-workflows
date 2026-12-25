@@ -240,7 +240,11 @@
 					"default": "chill",
 					"description": "Set the review profile: quiet for only the most important feedback, chill for balanced feedback, assertive for more feedback (which may feel nitpicky).",
 					"type": "string",
-					"enum": ["quiet", "chill", "assertive"]
+					"enum": [
+						"quiet",
+						"chill",
+						"assertive"
+					]
 				},
 				"auto_approvals": {
 					"default": {},
@@ -255,7 +259,10 @@
 						"min_blocking_severity": {
 							"description": "Minimum blocking severity | Set the lowest finding severity that can block automatic approval. Lower-severity findings remain visible as advisory feedback. Enable automatic approvals to use this setting. Leave it unset to keep the default blocking behavior. Required pre-merge checks, provider discussion rules, and approval risk limits still apply. In Perforce, only published inline findings count toward this threshold.",
 							"type": "string",
-							"enum": ["major", "critical"]
+							"enum": [
+								"major",
+								"critical"
+							]
 						},
 						"approve_on_skipped_review": {
 							"default": false,
@@ -265,7 +272,13 @@
 						"max_merge_risk": {
 							"description": "Maximum merge risk for approval | Highest inclusive merge risk that permits approval. Omitted limits can be inherited; merge risk is unrestricted only when no configuration source sets a limit. A configured limit requires an assessment covering the current commit.",
 							"type": "string",
-							"enum": ["minimal", "low", "moderate", "high", "critical"]
+							"enum": [
+								"minimal",
+								"low",
+								"moderate",
+								"high",
+								"critical"
+							]
 						},
 						"allow_author_approval": {
 							"default": true,
@@ -275,7 +288,13 @@
 						"max_security_risk": {
 							"description": "Maximum security risk for approval | Highest inclusive security architecture risk that permits approval. Security risk assessments require the Advanced plan or above. Omitted limits can be inherited; security risk is unrestricted only when no configuration source sets a limit. This is separate from Security finding severity. A configured limit requires an assessment covering the current commit.",
 							"type": "string",
-							"enum": ["minimal", "low", "moderate", "high", "critical"]
+							"enum": [
+								"minimal",
+								"low",
+								"moderate",
+								"high",
+								"critical"
+							]
 						},
 						"overrides": {
 							"description": "Overrides | Disable approvals or override risk limits by author team, changed paths, or both. When teams and paths are set, both must match. A matching file applies the override to the whole pull request. Any matching disabled override withholds approval. Otherwise, the strictest explicitly configured value wins for each limit; omitted values inherit the global limit. At most 15 distinct teams may be checked. Unavailable required team membership or changed-file evidence withholds approval.",
@@ -310,12 +329,24 @@
 									"max_merge_risk": {
 										"description": "Maximum merge risk for approval | Override the global merge-risk limit for matching pull requests. Omit to inherit the global limit.",
 										"type": "string",
-										"enum": ["minimal", "low", "moderate", "high", "critical"]
+										"enum": [
+											"minimal",
+											"low",
+											"moderate",
+											"high",
+											"critical"
+										]
 									},
 									"max_security_risk": {
 										"description": "Maximum security risk for approval | Override the global security-risk limit for matching pull requests. Omit to inherit the global limit. Security risk assessments require the Advanced plan or above.",
 										"type": "string",
-										"enum": ["minimal", "low", "moderate", "high", "critical"]
+										"enum": [
+											"minimal",
+											"low",
+											"moderate",
+											"high",
+											"critical"
+										]
 									}
 								},
 								"additionalProperties": false
@@ -463,7 +494,10 @@
 								"description": "Instructions for the label. Example: Apply when the PR contains changes to React components."
 							}
 						},
-						"required": ["label", "instructions"],
+						"required": [
+							"label",
+							"instructions"
+						],
 						"additionalProperties": false
 					}
 				},
@@ -499,6 +533,11 @@
 					"description": "Automatically assign the suggested reviewers to the PR.",
 					"type": "boolean"
 				},
+				"auto_assign_reviewers_on_drafts": {
+					"default": true,
+					"description": "Assign suggested reviewers on draft pull requests. When false, reviewers are assigned once the pull request is marked ready. Requires `auto_assign_reviewers: true`.",
+					"type": "boolean"
+				},
 				"suggested_reviewers_instructions": {
 					"default": [],
 					"description": "Reviewer Instructions | Map reviewers (users or team) to PR scenarios where they should be assigned. When empty, suggestions rely on prior PRs. Team handles are supported only on GitHub.",
@@ -521,10 +560,15 @@
 											"default": "user",
 											"description": "Whether the reviewer is an individual user or a team/group.",
 											"type": "string",
-											"enum": ["user", "group"]
+											"enum": [
+												"user",
+												"group"
+											]
 										}
 									},
-									"required": ["handle"],
+									"required": [
+										"handle"
+									],
 									"additionalProperties": false
 								},
 								"description": "List of reviewers to assign when the PR matches the instructions below. Each entry pairs a handle (username or team slug) with its type (user or group)."
@@ -536,7 +580,10 @@
 								"description": "Instructions for when to assign these reviewers. Example: Assign when the PR contains Windows registry changes."
 							}
 						},
-						"required": ["reviewers", "instructions"],
+						"required": [
+							"reviewers",
+							"instructions"
+						],
 						"additionalProperties": false
 					}
 				},
@@ -580,7 +627,10 @@
 								"description": "Additional review guidance for matching paths."
 							}
 						},
-						"required": ["path", "instructions"],
+						"required": [
+							"path",
+							"instructions"
+						],
 						"additionalProperties": false
 					}
 				},
@@ -638,7 +688,7 @@
 						},
 						"auto_pause_after_reviewed_commits": {
 							"default": 5,
-							"description": "Auto Pause After Reviewed Commits | Pause automatic reviews after this many reviewed commits since the last pause. Set to 0 to disable.",
+							"description": "Auto Pause After Reviewed Commits | Pause automatic reviews after this many reviewed pushes since the last pause. Each reviewed push counts once, however many commits it contains. Re-reviews of the same push don't count, and neither do pushes that contain only merge commits, such as merging the base branch into the pull request. Set to 0 to disable.",
 							"type": "integer",
 							"minimum": 0,
 							"maximum": 9007199254740991
@@ -821,7 +871,11 @@
 									"default": "warning",
 									"description": "Mode | Enforcement level: `off` disables the check, `warning` posts a warning, and `error` requires resolution before merging. If the request-changes workflow is enabled, `error` can block the PR until the check passes.",
 									"type": "string",
-									"enum": ["off", "warning", "error"]
+									"enum": [
+										"off",
+										"warning",
+										"error"
+									]
 								},
 								"threshold": {
 									"default": 80,
@@ -842,7 +896,11 @@
 									"default": "warning",
 									"description": "Mode | Enforcement level: `off` disables the check, `warning` posts a warning, and `error` requires resolution before merging. If the request-changes workflow is enabled, `error` can block the PR until the check passes.",
 									"type": "string",
-									"enum": ["off", "warning", "error"]
+									"enum": [
+										"off",
+										"warning",
+										"error"
+									]
 								},
 								"requirements": {
 									"default": "",
@@ -861,7 +919,11 @@
 									"default": "warning",
 									"description": "Mode | Enforcement level: `off` disables the check, `warning` posts a warning, and `error` requires resolution before merging. If the request-changes workflow is enabled, `error` can block the PR until the check passes.",
 									"type": "string",
-									"enum": ["off", "warning", "error"]
+									"enum": [
+										"off",
+										"warning",
+										"error"
+									]
 								}
 							},
 							"additionalProperties": false
@@ -875,7 +937,11 @@
 									"default": "warning",
 									"description": "Mode | Enforcement level: `off` disables the check, `warning` posts a warning, and `error` requires resolution before merging. If the request-changes workflow is enabled, `error` can block the PR until the check passes.",
 									"type": "string",
-									"enum": ["off", "warning", "error"]
+									"enum": [
+										"off",
+										"warning",
+										"error"
+									]
 								}
 							},
 							"additionalProperties": false
@@ -892,7 +958,11 @@
 										"default": "warning",
 										"description": "Mode | Enforcement level: `off` disables the check, `warning` posts a warning, and `error` requires resolution before merging. If the request-changes workflow is enabled, `error` can block the PR until the check passes.",
 										"type": "string",
-										"enum": ["off", "warning", "error"]
+										"enum": [
+											"off",
+											"warning",
+											"error"
+										]
 									},
 									"name": {
 										"default": "",
@@ -907,6 +977,10 @@
 										"type": "string",
 										"minLength": 1,
 										"maxLength": 10000
+									},
+									"uses_linked_issues": {
+										"description": "Uses Linked Issues | Whether this check reads requirements from linked issues. When this setting is omitted, the check uses linked issues. Set `false` only when the verdict never depends on linked issues. The check can then run without linked-issue context when the issues cannot be read. A check that uses linked issues waits until they can be read.",
+										"type": "boolean"
 									}
 								},
 								"additionalProperties": false
@@ -1012,7 +1086,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable Ruff | Ruff is a Python linter and code formatter. |  Enable Ruff integration. | v0.17.4",
+									"description": "Enable Ruff | Ruff is a Python linter and code formatter. |  Enable Ruff integration. | v0.17.6",
 									"type": "boolean"
 								},
 								"config_file": {
@@ -1029,7 +1103,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable markdownlint | markdownlint-cli2 is a static analysis tool to enforce standards and consistency for Markdown files. | Enable markdownlint integration. | v0.24.0",
+									"description": "Enable markdownlint | markdownlint-cli2 is a static analysis tool to enforce standards and consistency for Markdown files. | Enable markdownlint integration. | v0.24.2",
 									"type": "boolean"
 								}
 							},
@@ -1099,7 +1173,10 @@
 									"default": "default",
 									"description": "If set to 'picky', additional rules will be activated, i.e. rules that you might only find useful when checking formal text.",
 									"type": "string",
-									"enum": ["default", "picky"]
+									"enum": [
+										"default",
+										"picky"
+									]
 								}
 							},
 							"additionalProperties": false
@@ -1111,7 +1188,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable Biome | Biome is a fast formatter, linter, and analyzer for web projects. | Enable Biome integration. | v2.6.5",
+									"description": "Enable Biome | Biome is a fast formatter, linter, and analyzer for web projects. | Enable Biome integration. | v2.6.9",
 									"type": "boolean"
 								}
 							},
@@ -1154,7 +1231,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable PHPStan | PHPStan requires [config file](https://phpstan.org/config-reference#config-file) in your repository root. Please ensure that this file contains the `paths:` parameter. | v2.3.5",
+									"description": "Enable PHPStan | PHPStan requires [config file](https://phpstan.org/config-reference#config-file) in your repository root. Please ensure that this file contains the `paths:` parameter. | v2.3.7",
 									"type": "boolean"
 								},
 								"level": {
@@ -1268,7 +1345,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable Checkov | Checkov is a static code analysis tool for infrastructure-as-code files. | v3.4.3",
+									"description": "Enable Checkov | Checkov is a static code analysis tool for infrastructure-as-code files. | v3.4.14",
 									"type": "boolean"
 								}
 							},
@@ -1385,7 +1462,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable RuboCop | RuboCop is a Ruby static code analyzer (a.k.a. linter ) and code formatter. | v1.92.2",
+									"description": "Enable RuboCop | RuboCop is a Ruby static code analyzer (a.k.a. linter ) and code formatter. | v1.93.0",
 									"type": "boolean"
 								}
 							},
@@ -1437,7 +1514,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable zizmor | zizmor is a static security analyzer for GitHub Actions workflow files. | v1.32.0",
+									"description": "Enable zizmor | zizmor is a static security analyzer for GitHub Actions workflow files. | v1.33.1",
 									"type": "boolean"
 								}
 							},
@@ -1454,7 +1531,8 @@
 									"type": "boolean"
 								},
 								"config_file": {
-									"description": "Optional path to the PMD configuration file relative to the repository.",
+									"description": "Deprecated. This setting has no effect. Automated reviews use the built-in PMD ruleset for the selected review profile.",
+									"deprecated": true,
 									"type": "string"
 								}
 							},
@@ -1519,7 +1597,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable OpenGrep | OpenGrep is a high-performance static code analysis engine for finding security vulnerabilities and bugs across 17+ languages. | v1.33.1",
+									"description": "Enable OpenGrep | OpenGrep is a high-performance static code analysis engine for finding security vulnerabilities and bugs across 17+ languages. | v2.1.0",
 									"type": "boolean"
 								}
 							},
@@ -1532,7 +1610,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable Semgrep | Semgrep is a static analysis tool designed to scan code for security vulnerabilities and code quality issues. | Enable Semgrep integration. | v1.183.0",
+									"description": "Enable Semgrep | Semgrep is a static analysis tool designed to scan code for security vulnerabilities and code quality issues. | Enable Semgrep integration. | v1.187.0",
 									"type": "boolean"
 								},
 								"config_file": {
@@ -1592,7 +1670,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable Squawk for Postgres migration linting | Detects unsafe schema changes that can cause downtime or blocking locks | v2.71.0",
+									"description": "Enable Squawk for Postgres migration linting | Detects unsafe schema changes that can cause downtime or blocking locks | v2.74.0",
 									"type": "boolean"
 								}
 							},
@@ -1631,7 +1709,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable Pylint | Pylint is a Python static code analysis tool. | v4.1.3",
+									"description": "Enable Pylint | Pylint is a Python static code analysis tool. | v4.1.5",
 									"type": "boolean"
 								}
 							},
@@ -1657,7 +1735,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable Shopify Theme Check | A linter for Shopify themes that helps you follow Shopify theme & Liquid best practices | cli 5.0.1 | theme 3.58.2",
+									"description": "Enable Shopify Theme Check | A linter for Shopify themes that helps you follow Shopify theme & Liquid best practices | cli 5.1.0 | theme 3.58.2",
 									"type": "boolean"
 								}
 							},
@@ -1677,13 +1755,13 @@
 							"additionalProperties": false
 						},
 						"brakeman": {
-							"description": "Brakeman is a static analysis security vulnerability scanner for Ruby on Rails applications. | v8.1.0",
+							"description": "Brakeman is a static analysis security vulnerability scanner for Ruby on Rails applications. | v8.1.1",
 							"default": {},
 							"type": "object",
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable Brakeman | Brakeman is a static analysis security vulnerability scanner for Ruby on Rails applications. | v8.1.0",
+									"description": "Enable Brakeman | Brakeman is a static analysis security vulnerability scanner for Ruby on Rails applications. | v8.1.1",
 									"type": "boolean"
 								}
 							},
@@ -1774,7 +1852,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable React Doctor | React Doctor scans React codebases for security, performance, correctness, and accessibility issues. | v0.9.22",
+									"description": "Enable React Doctor | React Doctor scans React codebases for security, performance, correctness, and accessibility issues. | v0.9.23",
 									"type": "boolean"
 								}
 							},
@@ -1800,7 +1878,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable Blinter | Blinter is a linter for Windows batch files that provides comprehensive static analysis to identify syntax errors, security vulnerabilities, performance issues, and style problems. | v1.1.62",
+									"description": "Enable Blinter | Blinter is a linter for Windows batch files that provides comprehensive static analysis to identify syntax errors, security vulnerabilities, performance issues, and style problems. | v1.1.74",
 									"type": "boolean"
 								}
 							},
@@ -1839,7 +1917,7 @@
 							"properties": {
 								"enabled": {
 									"default": true,
-									"description": "Enable SkillSpector | SkillSpector is a security scanner for AI agent skills. It detects vulnerabilities, malicious patterns, and security risks in SKILL.md manifests and MCP configurations. | v2.12.0",
+									"description": "Enable SkillSpector | SkillSpector is a security scanner for AI agent skills. It detects vulnerabilities, malicious patterns, and security risks in SKILL.md manifests and MCP configurations. | v2.13.7",
 									"type": "boolean"
 								}
 							},
@@ -1897,7 +1975,11 @@
 									"default": "auto",
 									"description": "Jira | Allow creating Jira issues from chat. 'auto' disables the integration for public repositories.",
 									"type": "string",
-									"enum": ["auto", "enabled", "disabled"]
+									"enum": [
+										"auto",
+										"enabled",
+										"disabled"
+									]
 								},
 								"issue_template": {
 									"default": "",
@@ -1916,7 +1998,11 @@
 									"default": "auto",
 									"description": "Linear | Allow creating Linear issues from chat. 'auto' disables the integration for public repositories.",
 									"type": "string",
-									"enum": ["auto", "enabled", "disabled"]
+									"enum": [
+										"auto",
+										"enabled",
+										"disabled"
+									]
 								}
 							},
 							"additionalProperties": false
@@ -1933,7 +2019,8 @@
 			"properties": {
 				"opt_out": {
 					"default": false,
-					"description": "Opt Out | Disable knowledge base features that require data retention. Opting out stops new Learnings and stops existing ones from being used. When set in the repository or central YAML, the repository's stored Learnings are permanently erased after the next default-branch merge; settings changed only in the UI, repositories on GitLab, Bitbucket, Azure DevOps or Gerrit, and self-hosted CodeRabbit deployments do not erase. To delete Learnings without opting out, use the Learnings dashboard (up to 100 at a time) or the API.",
+					"description": "Opt out | Deprecated. You can only keep or remove an existing opt-out in the dashboard or API. Where Git restrictions are active, repository and central YAML or TypeScript can only keep an opt-out recorded for this repository in its organization before the cutoff. If CodeRabbit confirms that an explicit `opt_out: false` from Git takes effect on your default branch, you cannot opt out again through Git. When you remove the key, you keep your eligibility unless an explicit `false` from another Git configuration takes effect. Opting out disables knowledge base features that require data retention, including saving and using Learnings. On CodeRabbit Cloud for GitHub, an effective opt-out from Git permanently erases stored Learnings after the next merge to the default branch. Global overrides can erase Learnings across an organization.",
+					"deprecated": true,
 					"type": "boolean"
 				},
 				"web_search": {
@@ -1960,7 +2047,7 @@
 						},
 						"filePatterns": {
 							"default": [],
-							"description": "File Patterns | Patterns for your coding guideline documents. CodeRabbit scans these files to learn your standards and apply them during reviews. Multiple files supported; file names are case-sensitive. An entry may also reference another repository the CodeRabbit installation can read, as repo:path or owner/repo:path (e.g. engineering-standards:frontend/react.md, globs supported); such files are read at that repository's default branch. A bare repo name uses the reviewed repository's owner. On GitHub.com, owner/repo:path may reference another organization when the CodeRabbit App is installed there with access to the source repository. Every cross-organization source requires author and review-actor read access under the existing identity rules, even when named by trusted target configuration. Other providers require the same organization. Defaults include: (**/.cursorrules, .github/copilot-instructions.md, .github/instructions/**/*.instructions.md, **/CLAUDE.md, **/.claude/rules/**/*.md, **/GEMINI.md, .gemini/styleguide.md, **/.cursor/rules/*, **/.cursor/BUGBOT.md, **/.windsurfrules, **/.clinerules/*, **/.rules/*, **/AGENT.md, **/AGENTS.md, **/REVIEW.md, **/.greptile/rules.md).",
+							"description": "File Patterns | Patterns for your coding guideline documents. CodeRabbit scans these files to learn your standards and apply them during reviews. Multiple files supported; file names are case-sensitive. An entry may also reference another repository the CodeRabbit installation can read, as repo:path or owner/repo:path (e.g. engineering-standards:frontend/react.md, globs supported); such files are read at that repository's default branch. A bare repo name uses the reviewed repository's owner. On GitHub.com, owner/repo:path may reference another organization when the CodeRabbit App is installed there with access to the source repository. Every cross-organization source requires author and review-actor read access under the existing identity rules, even when named by trusted target configuration. Other providers require the same organization. Defaults include: (**/.cursorrules, .github/copilot-instructions.md, .github/instructions/**/*.instructions.md, **/CLAUDE.md, **/.claude/rules/**/*.md, **/.agents/rules/**/*.md, **/GEMINI.md, .gemini/styleguide.md, **/.cursor/rules/*, **/.cursor/BUGBOT.md, **/.windsurfrules, **/.clinerules/*, **/.rules/*, **/AGENT.md, **/AGENTS.md, **/REVIEW.md, **/.greptile/rules.md).",
 							"type": "array",
 							"items": {
 								"anyOf": [
@@ -1979,7 +2066,10 @@
 												"description": "Apply To | Comma-separated glob patterns for files these guidelines applies to (e.g., `**/*.ts`). Multiple patterns supported. File names are case-sensitive."
 											}
 										},
-										"required": ["files", "applyTo"],
+										"required": [
+											"files",
+											"applyTo"
+										],
 										"additionalProperties": false
 									}
 								]
@@ -1996,7 +2086,11 @@
 							"default": "auto",
 							"description": "Learnings | Choose scope: 'local' (repo), 'global' (org), or 'auto' (local for public repos, global for private repos).",
 							"type": "string",
-							"enum": ["local", "global", "auto"]
+							"enum": [
+								"local",
+								"global",
+								"auto"
+							]
 						},
 						"approval_delay": {
 							"default": 0,
@@ -2016,7 +2110,11 @@
 							"default": "auto",
 							"description": "Issues | Choose scope for GitHub/GitLab issues: 'local' (repo), 'global' (org), or 'auto' (local for public repos, global for private repos).",
 							"type": "string",
-							"enum": ["local", "global", "auto"]
+							"enum": [
+								"local",
+								"global",
+								"auto"
+							]
 						}
 					},
 					"additionalProperties": false
@@ -2029,7 +2127,11 @@
 							"default": "auto",
 							"description": "Jira | Use Jira as a knowledge source. 'auto' disables the integration for public repositories.",
 							"type": "string",
-							"enum": ["auto", "enabled", "disabled"]
+							"enum": [
+								"auto",
+								"enabled",
+								"disabled"
+							]
 						},
 						"project_keys": {
 							"default": [],
@@ -2058,7 +2160,11 @@
 							"default": "auto",
 							"description": "Linear | Use Linear as a knowledge source. 'auto' disables the integration for public repositories.",
 							"type": "string",
-							"enum": ["auto", "enabled", "disabled"]
+							"enum": [
+								"auto",
+								"enabled",
+								"disabled"
+							]
 						},
 						"team_keys": {
 							"default": [],
@@ -2079,7 +2185,11 @@
 							"default": "auto",
 							"description": "PRs | Choose scope: 'local' (repo), 'global' (org), or 'auto' (local for public repos, global for private repos).",
 							"type": "string",
-							"enum": ["local", "global", "auto"]
+							"enum": [
+								"local",
+								"global",
+								"auto"
+							]
 						}
 					},
 					"additionalProperties": false
@@ -2092,7 +2202,11 @@
 							"default": "auto",
 							"description": "MCP | Use MCP servers as a knowledge source. 'auto' disables the integration for public repositories.",
 							"type": "string",
-							"enum": ["auto", "enabled", "disabled"]
+							"enum": [
+								"auto",
+								"enabled",
+								"disabled"
+							]
 						},
 						"disabled_servers": {
 							"description": "Disabled MCP Servers | Specify MCP server labels to disable (case-insensitive). These servers will be excluded from reviews and knowledge base queries.",
@@ -2108,7 +2222,11 @@
 					"default": "disabled",
 					"description": "Automatic Linking Mode | For Auto, private repositories may automatically link to public or private repositories, while public repositories may automatically link only to public repositories. Enabled uses context from any eligible repository in the organization, whether public or private. Disabled creates no automatic repository links. Manual repository links configured below are unaffected.",
 					"type": "string",
-					"enum": ["auto", "enabled", "disabled"]
+					"enum": [
+						"auto",
+						"enabled",
+						"disabled"
+					]
 				},
 				"automatic_repository_linking": {
 					"default": false,
@@ -2119,7 +2237,6 @@
 				"linked_repositories": {
 					"default": [],
 					"description": "Linked Repositories | Repositories that CodeRabbit should consider when reviewing PRs in this repo. Use this to surface cross-repo dependencies and catch breaking changes across related codebases.",
-					"maxItems": 20,
 					"type": "array",
 					"items": {
 						"type": "object",
@@ -2136,7 +2253,9 @@
 								"maxLength": 2000
 							}
 						},
-						"required": ["repository"],
+						"required": [
+							"repository"
+						],
 						"additionalProperties": false
 					}
 				}
@@ -2382,7 +2501,10 @@
 										"description": "Deprecated. This setting has no effect: docstring generation has been retired."
 									}
 								},
-								"required": ["path", "instructions"],
+								"required": [
+									"path",
+									"instructions"
+								],
 								"additionalProperties": false
 							}
 						}
@@ -2413,7 +2535,10 @@
 										"description": "Additional unit-test-generation guidelines for matching paths."
 									}
 								},
-								"required": ["path", "instructions"],
+								"required": [
+									"path",
+									"instructions"
+								],
 								"additionalProperties": false
 							}
 						}
@@ -2495,7 +2620,10 @@
 										"description": "Instructions for the label. Example: New feature or request."
 									}
 								},
-								"required": ["label", "instructions"],
+								"required": [
+									"label",
+									"instructions"
+								],
 								"additionalProperties": false
 							}
 						},
