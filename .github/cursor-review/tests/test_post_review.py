@@ -1451,28 +1451,26 @@ class FirstReviewConfirmationTest(unittest.TestCase):
                 ledger = ledger_from_posted_body(posted[1]["body"])
                 self.assertEqual(ledger["post_failed_count"], len(self.ANCHORED))
 
-    def test_an_unreadable_review_list_posts_the_fallback_untagged(self):
-        """UNKNOWN is neither of the other two. The findings still reach the ledger —
-        losing them is never the answer — but as `[unanchorable]`, the conservative
-        reading, because `lost_to_fallback` is a claim and nothing here supports it."""
-        stderr_buf = io.StringIO()
-        with contextlib.redirect_stderr(stderr_buf):
-            posted = EndToEndPostTest().run_main(
-                self.ANCHORED,
-                post_returncode=1,
-                stderr="gh: Bad Gateway (HTTP 502)",
-                list_returncode=1,
-            )
-        self.assertEqual(len(posted), 2, "the fallback still posts")
-        fallback = posted[1]["body"]
-        self.assertIn(PR.BODY_ONLY_SENTINEL_PREFIX, fallback, "the findings still reach it")
-        ledger = ledger_from_posted_body(fallback)
-        self.assertEqual(ledger["entry_count"], len(self.ANCHORED))
-        for entry in ledger["entries"]:
-            self.assertNotIn("lost_to_fallback", entry)
-        self.assertEqual(ledger["post_failed_count"], 0)
-        self.assertEqual(ledger["unanchorable_count"], len(self.ANCHORED))
-        self.assertIn("could not confirm whether the first POST landed", stderr_buf.getvalue())
+    def test_an_unreadable_review_list_declines_the_fallback(self):
+        """UNKNOWN fails closed for every cause, not only a throttle: a 502 can follow a
+        committed write and the fallback body differs, so its identity check could not
+        recognise the first review. Findings go to the job summary, nothing is reposted."""
+        outputs, summaries, notes = {}, [], []
+        driver = EndToEndPostTest()
+        posted = driver.run_main(
+            self.ANCHORED,
+            post_returncode=1,
+            stderr="gh: Bad Gateway (HTTP 502)",
+            list_returncode=1,
+            outputs=outputs,
+            summaries=summaries,
+            notes=notes,
+        )
+        self.assertEqual(len(posted), 1, "no second write went out")
+        self.assertEqual(outputs["delivered"], "false")
+        self.assertEqual(len(summaries), 1)
+        self.assertIn(PR.POST_UNCONFIRMED_SUMMARY_NOTE, notes)
+        self.assertEqual(driver.exit_code, 1)
 
     def test_a_transport_error_with_no_http_status_goes_through_the_read(self):
         """No status at all is UNDECIDED, not "not a 4xx we recognize" — a connection
@@ -2097,31 +2095,26 @@ class ReadOnlyGuardExcludesThrottlesTest(unittest.TestCase):
         )
         self.assertEqual(driver.exit_code, 1, "an unverified write is not a green step")
 
-    def test_an_unknown_read_that_is_not_a_throttle_still_posts_the_fallback(self):
-        """The other side of the decline: only a THROTTLE withholds the fallback.
-
-        A 5xx, a dropped connection, a 408 or a 425 can also leave the write undecided,
-        but none of them says a rate window is closed and none of them is evidence the
-        first request was served — so the pre-BE-12691 behaviour stands: post the
-        fallback, and tag nothing `lost_to_fallback`, since that flag asserts the first
-        review is ABSENT and a read that failed supports no such claim (BE-4785).
-        """
-        calls, sleeps = [], []
-        posted = EndToEndPostTest().run_main(
+    def test_an_unknown_read_that_is_not_a_throttle_also_declines_the_fallback(self):
+        """A 5xx with an unreadable list is as undecided as a throttle: no second write."""
+        calls, sleeps, outputs, notes = [], [], {}, []
+        driver = EndToEndPostTest()
+        posted = driver.run_main(
             self.ANCHORED,
             post_returncode=1,
             stderr="gh: Server Error (HTTP 500)",
             list_returncode=1,
             list_calls=calls,
             sleeps=sleeps,
+            outputs=outputs,
+            notes=notes,
         )
-        self.assertEqual(calls, [("o/r", "1"), ("o/r", "1")])
+        self.assertEqual(calls, [("o/r", "1")])
         self.assertEqual(sleeps, [], "nothing here is a throttle, so nothing waits")
-        self.assertEqual(len(posted), 2, "undecided-but-unthrottled posts the fallback")
-        ledger = ledger_from_posted_body(posted[1]["body"])
-        for entry in ledger["entries"]:
-            self.assertNotIn("lost_to_fallback", entry)
-
+        self.assertEqual(len(posted), 1)
+        self.assertEqual(outputs["delivered"], "false")
+        self.assertIn(PR.POST_UNCONFIRMED_SUMMARY_NOTE, notes)
+        self.assertEqual(driver.exit_code, 1)
 
     def test_gh_status_is_read_out_of_every_rendering_gh_uses(self):
         """One status parser, three renderings, and the LAST one wins.
@@ -2958,15 +2951,57 @@ class PostTimeoutTest(unittest.TestCase):
     def test_a_timeout_becomes_an_undecided_result_not_an_exception(self):
         """Reported as a nonzero CompletedProcess, exactly as the list read's timeout
         is, so the caller reads it through the ordinary failure classifiers instead of
-        dying on a TimeoutExpired the recovery path does not catch."""
+        dying on a TimeoutExpired the recovery path does not catch.
+
+        `time.sleep` is mocked because this run exhausts `gh_post_review`'s own
+        bounded retry (oploop1144-5): every attempt times out the same way, so every
+        retry's own `confirm_landed` read also times out (the same `subprocess.run`
+        stub serves it) and answers unconfirmed, which is exactly what should drive
+        a retry here — this test is about the FINAL result shape, not the backoff.
+        """
         with mock.patch.object(
             PR.subprocess, "run",
             side_effect=subprocess.TimeoutExpired(cmd=["gh"], timeout=60),
-        ):
+        ), mock.patch.object(PR.time, "sleep"):
             result = PR.gh_post_review("o/r", "1", "{}")
         self.assertIsInstance(result, subprocess.CompletedProcess)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("timed out", result.stderr)
+
+    def test_an_unreadable_confirmation_stops_the_retry_and_stays_undecided(self):
+        """First POST 5xx with an unreadable confirmation: a second POST could
+        duplicate a review that did land, so none is sent and the result still
+        counts as possibly landed."""
+        def cp(rc, out="", err=""):
+            return subprocess.CompletedProcess(["gh"], rc, out, err)
+        first = cp(1, "HTTP/2.0 502 Bad Gateway\r\n\r\n", "gh: HTTP 502")
+        with mock.patch.object(
+            PR, "_gh_post_review_once", side_effect=[first]
+        ) as once, mock.patch.object(PR, "confirm_landed", return_value=None), \
+                mock.patch.object(PR.time, "sleep") as sleep_mock:
+            result = PR.gh_post_review("o/r", "1", "{}")
+        self.assertEqual(once.call_count, 1, "no second write while delivery is unknown")
+        sleep_mock.assert_not_called()
+        self.assertEqual(PR.gh_http_status(result), 502)
+        self.assertTrue(PR.post_may_have_landed(result))
+
+    def test_a_sleep_that_overruns_the_budget_starts_no_further_post(self):
+        def cp(rc, out="", err=""):
+            return subprocess.CompletedProcess(["gh"], rc, out, err)
+        first = cp(1, "HTTP/2.0 502 Bad Gateway\r\n\r\n", "gh: HTTP 502")
+        clock = [0.0]
+
+        def oversleep(_seconds):
+            clock[0] += PR.POST_REVIEW_RETRY_BUDGET_SECONDS
+
+        with mock.patch.object(
+            PR, "_gh_post_review_once", side_effect=[first, first]
+        ) as once, mock.patch.object(PR, "confirm_landed", return_value=False), \
+                mock.patch.object(PR.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(PR.time, "sleep", side_effect=oversleep):
+            result = PR.gh_post_review("o/r", "1", "{}")
+        self.assertEqual(once.call_count, 1, "the overrun sleep ends the retries")
+        self.assertNotEqual(result.returncode, 0)
 
     def test_a_timeout_that_captured_output_decodes_it_instead_of_carrying_bytes(self):
         """`TimeoutExpired.stdout` is the RAW BYTES the pipe had buffered even under
@@ -2977,10 +3012,13 @@ class PostTimeoutTest(unittest.TestCase):
         — losing the findings on the very path built to preserve them.
         """
         partial = b"HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n"
+        # `time.sleep` mocked: this run exhausts `gh_post_review`'s own bounded retry
+        # (oploop1144-5) — see the docstring on
+        # `test_a_timeout_becomes_an_undecided_result_not_an_exception` above.
         with mock.patch.object(
             PR.subprocess, "run",
             side_effect=subprocess.TimeoutExpired(cmd=["gh"], timeout=60, output=partial),
-        ):
+        ), mock.patch.object(PR.time, "sleep"):
             result = PR.gh_post_review("o/r", "1", "{}")
         self.assertIsInstance(result.stdout, str, "decoded at the source, once")
         self.assertEqual(PR.gh_status_line(result), "HTTP/2.0 403 Forbidden")
@@ -2993,23 +3031,31 @@ class PostTimeoutTest(unittest.TestCase):
     def test_a_severed_multibyte_capture_degrades_rather_than_raising(self):
         """A kill can land mid-character. A diagnostic must never be the thing that
         raises, so the decode replaces rather than strict-errors."""
+        # `time.sleep` mocked: this run exhausts `gh_post_review`'s own bounded retry
+        # (oploop1144-5) — see the docstring on
+        # `test_a_timeout_becomes_an_undecided_result_not_an_exception` above.
         with mock.patch.object(
             PR.subprocess, "run",
             side_effect=subprocess.TimeoutExpired(
                 cmd=["gh"], timeout=60, output=b"HTTP/2.0 502 Bad Gateway\r\n\r\n\xe2\x82",
             ),
-        ):
+        ), mock.patch.object(PR.time, "sleep"):
             result = PR.gh_post_review("o/r", "1", "{}")
         self.assertIsInstance(result.stdout, str)
         self.assertIn("502", PR.format_post_failure("Review", result))
 
     def test_a_timed_out_post_takes_the_undecided_path(self):
         """It carries no HTTP status, so it is neither a throttle nor a read-only
-        token — it is genuinely undecided, and the PR gets asked."""
+        token — it is genuinely undecided, and the PR gets asked.
+
+        `time.sleep` mocked: this run exhausts `gh_post_review`'s own bounded retry
+        (oploop1144-5) — see the docstring on
+        `test_a_timeout_becomes_an_undecided_result_not_an_exception` above.
+        """
         with mock.patch.object(
             PR.subprocess, "run",
             side_effect=subprocess.TimeoutExpired(cmd=["gh"], timeout=60),
-        ):
+        ), mock.patch.object(PR.time, "sleep"):
             result = PR.gh_post_review("o/r", "1", "{}")
         self.assertIsNone(
             PR.gh_http_status(result),
@@ -3022,6 +3068,204 @@ class PostTimeoutTest(unittest.TestCase):
             "the request may have been served — ask the PR rather than guess",
         )
         self.assertEqual(PR.throttle_delay_seconds(result), PR.THROTTLE_DELAY_DEFAULT_SECONDS)
+
+
+class PostReviewRetryTest(unittest.TestCase):
+    """`gh_post_review` retries a 5xx / transport failure (oploop1144-5).
+
+    THE FAILURE THIS PINS. FE #22315's `cursor-review` round ran all six reviewer
+    jobs and `Consolidate panel` to `SUCCESS` with zero findings, then lost the
+    whole result to one transient `HTTP 502` on the no-findings POST: `gh api`
+    returned nonzero, `post_or_degrade` had no retry, and the round's only artifact
+    was two red checks and nothing on the PR — a human had to notice and re-run
+    the job by hand (run 41813305200, job 126519108973).
+
+    Retrying blindly would risk a duplicate review if the failed response actually
+    carried a write GitHub's API had already committed (the same gateway-timeout
+    shape `post_may_have_landed`'s docstring names), so each retry asks the PR
+    first via the same `confirm_landed` every other failure path already uses.
+    """
+
+    def _fake_run(self, post_results, list_result, post_calls, list_calls):
+        """A `subprocess.run` stub that tells the review POST apart from the
+        reviews-list GET by argv shape, the same discriminator `gh_post_review`
+        and `gh_list_reviews` build their argv with."""
+
+        def fake_run(argv, **kwargs):
+            if "--method" in argv:
+                post_calls.append(argv)
+                result = post_results[min(len(post_calls) - 1, len(post_results) - 1)]
+                return subprocess.CompletedProcess(
+                    args=argv, returncode=result[0], stdout=result[1], stderr=result[2]
+                )
+            list_calls.append(argv)
+            return subprocess.CompletedProcess(
+                args=argv, returncode=list_result[0], stdout=list_result[1], stderr=list_result[2]
+            )
+
+        return fake_run
+
+    def test_a_5xx_retries_and_succeeds_on_the_second_attempt(self):
+        post_calls, list_calls = [], []
+        fake_run = self._fake_run(
+            post_results=[
+                (1, "HTTP/2.0 502 Bad Gateway\r\n\r\n", "gh: Server Error (HTTP 502)"),
+                (0, "HTTP/2.0 200 OK\r\n\r\n{}", ""),
+            ],
+            list_result=(0, "[[]]", ""),
+            post_calls=post_calls,
+            list_calls=list_calls,
+        )
+        with mock.patch.object(PR.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(PR.time, "sleep") as sleep_mock:
+            result = PR.gh_post_review(
+                "o/r", "1", json.dumps({"commit_id": "deadbee", "body": "b"})
+            )
+        self.assertEqual(result.returncode, 0, "the retried attempt is what is returned")
+        self.assertEqual(len(post_calls), 2, "one retry, not three")
+        self.assertEqual(len(list_calls), 1, "asked once, between the two POSTs")
+        sleep_mock.assert_called_once_with(5)
+
+    def test_a_persistent_5xx_exhausts_retries_and_reports_the_last_status(self):
+        post_calls, list_calls = [], []
+        fake_run = self._fake_run(
+            post_results=[(1, "HTTP/2.0 502 Bad Gateway\r\n\r\n", "gh: Server Error (HTTP 502)")],
+            list_result=(0, "[[]]", ""),
+            post_calls=post_calls,
+            list_calls=list_calls,
+        )
+        with mock.patch.object(PR.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(PR.time, "sleep") as sleep_mock:
+            result = PR.gh_post_review(
+                "o/r", "1", json.dumps({"commit_id": "deadbee", "body": "b"})
+            )
+        self.assertNotEqual(result.returncode, 0, "still a failure — exhausted, not swallowed")
+        self.assertEqual(PR.gh_http_status(result), 502)
+        self.assertEqual(
+            len(post_calls), PR.POST_REVIEW_MAX_ATTEMPTS, "every attempt spent, no more"
+        )
+        self.assertEqual(len(list_calls), PR.POST_REVIEW_MAX_ATTEMPTS - 1, "one ask per retry")
+        self.assertEqual(
+            sleep_mock.call_args_list,
+            [mock.call(s) for s in PR.POST_REVIEW_RETRY_DELAYS_SECONDS],
+        )
+
+    def test_slow_failures_stop_retrying_once_the_time_budget_is_spent(self):
+        post_calls, list_calls = [], []
+        fake_run = self._fake_run(
+            post_results=[(1, "", "gh api timed out")],
+            list_result=(0, "[[]]", ""),
+            post_calls=post_calls,
+            list_calls=list_calls,
+        )
+        clock = [0.0]
+
+        def slow_run(argv, **kwargs):
+            clock[0] += 60
+            return fake_run(argv, **kwargs)
+
+        with mock.patch.object(PR.subprocess, "run", side_effect=slow_run), \
+                mock.patch.object(PR.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(PR.time, "sleep"):
+            result = PR.gh_post_review(
+                "o/r", "1", json.dumps({"commit_id": "deadbee", "body": "b"})
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(
+            len(post_calls), 1, "the slow read spent the budget — no retry starts"
+        )
+
+    def test_fast_failures_still_retry_inside_the_time_budget(self):
+        post_calls, list_calls = [], []
+        fake_run = self._fake_run(
+            post_results=[(1, "", "gh api timed out")],
+            list_result=(0, "[[]]", ""),
+            post_calls=post_calls,
+            list_calls=list_calls,
+        )
+        clock = [0.0]
+
+        def slow_run(argv, **kwargs):
+            clock[0] += 30
+            return fake_run(argv, **kwargs)
+
+        with mock.patch.object(PR.subprocess, "run", side_effect=slow_run), \
+                mock.patch.object(PR.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(PR.time, "sleep"):
+            PR.gh_post_review("o/r", "1", json.dumps({"commit_id": "deadbee", "body": "b"}))
+        self.assertEqual(len(post_calls), 2, "no third attempt past the budget")
+
+    def test_a_4xx_is_never_retried(self):
+        """A 422 is GitHub validating and refusing before writing anything — the
+        exact case AGENTS.md rule 9 means by 'do not swallow a genuine 4xx': it
+        must stay red on the first attempt, with no extra read spent asking."""
+        post_calls, list_calls = [], []
+        fake_run = self._fake_run(
+            post_results=[(1, "", "gh: Unprocessable Entity (HTTP 422)")],
+            list_result=(0, "[[]]", ""),
+            post_calls=post_calls,
+            list_calls=list_calls,
+        )
+        with mock.patch.object(PR.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(PR.time, "sleep") as sleep_mock:
+            result = PR.gh_post_review("o/r", "1", json.dumps({"commit_id": "c", "body": "b"}))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(post_calls), 1, "no retry on a validation rejection")
+        self.assertEqual(len(list_calls), 0, "a 4xx needs no read, same as post_or_degrade's")
+        sleep_mock.assert_not_called()
+
+    def test_a_throttled_403_is_not_retried_by_this_layer(self):
+        """The existing backoff-then-read for a throttle (403/408/425/429) lives in
+        the CALLER, which asks once after a single attempt — this layer must not
+        duplicate or race that by also retrying the write itself."""
+        post_calls, list_calls = [], []
+        fake_run = self._fake_run(
+            post_results=[
+                (
+                    1, "HTTP/2.0 403 Forbidden\r\nRetry-After: 30\r\n\r\n",
+                    "gh: You have exceeded a secondary rate limit. (HTTP 403)",
+                )
+            ],
+            list_result=(0, "[[]]", ""),
+            post_calls=post_calls,
+            list_calls=list_calls,
+        )
+        with mock.patch.object(PR.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(PR.time, "sleep") as sleep_mock:
+            result = PR.gh_post_review("o/r", "1", json.dumps({"commit_id": "c", "body": "b"}))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(len(post_calls), 1, "one attempt — the caller owns the throttle wait")
+        self.assertEqual(len(list_calls), 0, "no read happens inside this layer for a throttle")
+        sleep_mock.assert_not_called()
+
+    def test_a_retry_that_finds_the_write_already_landed_does_not_resend(self):
+        """A 502 can be raised on a write GitHub's API committed before the
+        response failed. A confirmed-landed read between attempts must stop the
+        retry and report success, so no later read can turn it into a loss."""
+        post_calls, list_calls = [], []
+        landed_review = json.dumps([[{
+            "state": "COMMENTED",
+            "user": {"type": "Bot", "login": "github-actions[bot]"},
+            "commit_id": "deadbee",
+            "body": f"{PR.CONSOLIDATED_MARKER}\n\nFound **0** finding(s).",
+        }]])
+        fake_run = self._fake_run(
+            post_results=[(1, "HTTP/2.0 502 Bad Gateway\r\n\r\n", "gh: Server Error (HTTP 502)")],
+            list_result=(0, landed_review, ""),
+            post_calls=post_calls,
+            list_calls=list_calls,
+        )
+        payload = json.dumps({
+            "commit_id": "deadbee",
+            "body": f"{PR.CONSOLIDATED_MARKER}\n\nFound **0** finding(s).",
+        })
+        with mock.patch.object(PR.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(PR.time, "sleep") as sleep_mock:
+            result = PR.gh_post_review("o/r", "1", payload)
+        self.assertEqual(result.returncode, 0, "confirmed on the PR — delivered")
+        self.assertEqual(len(post_calls), 1, "confirmed landed — never resent")
+        self.assertEqual(len(list_calls), 1)
+        sleep_mock.assert_not_called()
 
 
 class ThrottleBackoffTest(unittest.TestCase):
