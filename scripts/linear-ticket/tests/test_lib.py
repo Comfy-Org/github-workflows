@@ -22,6 +22,31 @@ class ExtractCandidates(unittest.TestCase):
             lib.extract_candidates("ADR-0008 covers BE-12, adr-9"), ["BE-12"]
         )
 
+    def test_ignores_uuids_even_when_whole_segments_look_like_tickets(self):
+        self.assertEqual(
+            lib.extract_candidates(
+                "Trace 4567a5de-ABCD-4123-9302-78aafc735299\n"
+                "![ENG-7](https://example.com/files/abcdef12-5678-4a1b-8cde-123456789abc)"
+            ),
+            ["ENG-7"],
+        )
+
+    def test_attachments_do_not_use_up_the_candidate_limit(self):
+        images = [
+            f"![result](https://example.com/aaaa{i:04x}-1234-4abc-99ab-000000000000)"
+            for i in range(lib.MAX_CANDIDATES)
+        ]
+        self.assertEqual(lib.extract_candidates("\n".join(images + ["Closes BE-41"])), ["BE-41"])
+
+    def test_matches_complete_keys_in_branch_names_and_issue_links(self):
+        self.assertEqual(
+            lib.extract_candidates(
+                "thread-3v7 9abc-123 fix/ui2-3-redesign ops-4_cleanup "
+                "https://linear.app/team/issue/BE-51/details"
+            ),
+            ["UI2-3", "OPS-4", "BE-51"],
+        )
+
     def test_uppercases(self):
         self.assertEqual(lib.extract_candidates("fixes be-1234 please"), ["BE-1234"])
 

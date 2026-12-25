@@ -40,7 +40,10 @@ MARKER = "<!-- linear-ticket-check -->"
 CONTEXT = "Linear ticket"
 
 # The design's case-insensitive identifier shape: [A-Z][A-Z0-9]*-\d+.
-_CANDIDATE_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*-[0-9]+")
+_CANDIDATE_RE = re.compile(
+    r"(?<![a-z0-9])[a-z][a-z0-9]*-[0-9]+(?![a-z0-9])", re.ASCII | re.IGNORECASE
+)
+_UUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 # A valid Linear team key: uppercase, starts with a letter.
 _TEAM_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]*$")
 
@@ -58,8 +61,9 @@ def extract_candidates(text: str) -> list[str]:
     out into an unbounded diagnostic query.
     """
     seen: dict[str, None] = {}
-    for match in _CANDIDATE_RE.findall(text or ""):
-        candidate = match.upper()
+    searchable = _UUID_RE.sub(" ", text or "")
+    for match in _CANDIDATE_RE.finditer(searchable):
+        candidate = match.group().upper()
         if candidate.startswith(_NON_TICKET_PREFIXES):
             continue
         seen.setdefault(candidate, None)
