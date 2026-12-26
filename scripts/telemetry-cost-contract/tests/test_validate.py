@@ -218,6 +218,52 @@ class MergeRaceBeforeValidate(unittest.TestCase):
         self.assertEqual(validator(github).run(fork_event), 0)
         self.assertEqual(github.statuses, [])
 
+    def _fork_head_lookup_github(self, head_prs):
+        github = FakeGitHub()
+        requests = []
+
+        def get(path, *, paginate=False):
+            requests.append(path)
+            if path.endswith("/commits/abc123/pulls"):
+                return []
+            if "/pulls?" in path:
+                return head_prs
+            if path.endswith("/pulls/17"):
+                return dict(github.pr)
+            raise AssertionError(f"unexpected GitHub request: {path}")
+
+        github.get = get
+        return github, requests
+
+    @staticmethod
+    def _fork_event():
+        return {"workflow_run": {"event": "pull_request", "head_sha": "abc123",
+                                 "pull_requests": [], "head_branch": "feat/x y",
+                                 "head_repository": {"owner": {"login": "forker"}}}}
+
+    def test_fork_pr_resolves_via_head_branch_lookup(self):
+        # BE-30306: empty pull_requests AND empty commit association for a fork head.
+        github, requests = self._fork_head_lookup_github([
+            {"number": 17, "head": {"sha": "abc123"},
+             "base": {"repo": {"full_name": "Comfy-Org/example"}}},
+        ])
+
+        self.assertEqual(validator(github).run(self._fork_event()), 0)
+        self.assertEqual([s[1] for s in github.statuses], ["pending", "success"])
+        self.assertIn("/repos/Comfy-Org/example/pulls?state=open&head=forker%3Afeat%2Fx+y",
+                      requests)
+
+    def test_head_branch_lookup_ignores_stale_sha_and_foreign_base(self):
+        github, _ = self._fork_head_lookup_github([
+            {"number": 17, "head": {"sha": "older"},
+             "base": {"repo": {"full_name": "Comfy-Org/example"}}},
+            {"number": 18, "head": {"sha": "abc123"},
+             "base": {"repo": {"full_name": "someone/else"}}},
+        ])
+
+        self.assertEqual(validator(github).run(self._fork_event()), 1)
+        self.assertEqual([s[1] for s in github.statuses], ["error"])
+
     def test_closed_without_merging_still_fails_closed(self):
         # A closed-but-not-merged PR is genuine ambiguity (abandoned PR, not a merge race):
         # there is no "the result is moot, it already merged" justification to skip silently.

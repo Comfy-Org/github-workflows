@@ -600,8 +600,8 @@ class Validator:
         """Exactly one open PR, ``_ALREADY_MERGED`` if the commit's one associated PR merged
         before this run could execute, or ``None`` if genuinely ambiguous (zero or multiple
         candidates with none merged). Same-repo runs carry workflow_run.pull_requests; fork
-        runs do not, so fall back to the commit->PR association (GitHub-owned data either
-        way)."""
+        runs do not, so fall back to the commit->PR association, then to an open-PR lookup
+        by the fork's ``owner:branch`` (GitHub-owned data every way; no fork checkout)."""
         wr = event.get("workflow_run") or {}
         candidates = [pr.get("number") for pr in (wr.get("pull_requests") or []) if pr.get("number")]
         if not candidates:
@@ -610,6 +610,8 @@ class Validator:
                 pr.get("number") for pr in assoc
                 if (pr.get("base") or {}).get("repo", {}).get("full_name") == self.gh.repo
             ]
+        if not candidates:
+            candidates = self._head_branch_candidates(wr, head_sha)
 
         open_prs: list[int] = []
         merged_prs: list[int] = []
@@ -636,6 +638,23 @@ class Validator:
               f"{len(open_prs)} (event={wr.get('event')}). Refusing to publish an "
               "ambiguous result.")
         return None
+
+    def _head_branch_candidates(self, wr: dict, head_sha: str) -> list[int]:
+        """Open PRs whose head is ``<head owner>:<head branch>`` AND sits at ``head_sha``,
+        based in this repo. GitHub leaves both workflow_run.pull_requests and the
+        commit->PR association empty for some fork heads (BE-30306)."""
+        owner = ((wr.get("head_repository") or {}).get("owner") or {}).get("login")
+        branch = wr.get("head_branch")
+        if not owner or not branch:
+            return []
+        query = urllib.parse.urlencode({"state": "open", "head": f"{owner}:{branch}"})
+        prs = self.gh.get(f"/repos/{self.gh.repo}/pulls?{query}") or []
+        return [
+            pr.get("number") for pr in prs
+            if pr.get("number")
+            and (pr.get("head") or {}).get("sha") == head_sha
+            and ((pr.get("base") or {}).get("repo") or {}).get("full_name") == self.gh.repo
+        ]
 
 
 def main() -> int:
