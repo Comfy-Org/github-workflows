@@ -28,7 +28,7 @@ class of problem rather than what a schema library calls "invalid":
     failure for a repo that has cleaned up and wants to stay clean.
 
 An unknown key is reported wherever the schema object it sits in accepts only the
-names it lists — whether it says so with `additionalProperties: false` (all 112
+names it lists — whether it says so with `additionalProperties: false` (all 114
 such objects in the vendored schema, which jsonschema reports) or simply by naming
 `properties` and nothing else (none today, which `_walk_unknown_keys` would report). A node that opts OUT of that
 — any of `_OPENER_KEYWORDS` — is left alone in both halves.
@@ -112,7 +112,7 @@ STRIPPED_KEYWORDS = frozenset({"additionalProperties", "unevaluatedProperties"})
 # Keywords that leave a schema object OPEN to keys its own `properties` block does
 # not name. Upstream's schema used to close only seven objects with an explicit
 # `additionalProperties: false`, while 105 more declared `properties` and said
-# nothing at all about the rest; since #467's refresh it closes all 112
+# nothing at all about the rest; since #467's refresh it closes all of them (114 today)
 # explicitly, but the walk stays for a refresh that reverts that. A
 # typo inside one of those — `reviews.profil`, `golangci-lint.enabld` — is stripped
 # by CodeRabbit exactly like a root-level one, but jsonschema has nothing to
@@ -655,7 +655,7 @@ def _walk_unknown_keys(data, schema, node, schema_index, severity, limit):
     """Unknown keys inside objects the schema closes BY OMISSION.
 
     jsonschema reports an unknown key only where the schema says `additionalProperties`
-    / `unevaluatedProperties` — all 112 objects in the vendored schema since
+    / `unevaluatedProperties` — all 114 objects in the vendored schema since
     #467 (seven before). This walks the parsed document alongside the schema and
     reports the rest (105 before #467, none now): a node that
     declares a dict-valued `properties` and NONE of `_OPENER_KEYWORDS` accepts
