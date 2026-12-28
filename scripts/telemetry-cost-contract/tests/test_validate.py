@@ -4,6 +4,7 @@ fail-closed-status-publishing cluster (cursor-review findings on validate.py:214
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -218,52 +219,6 @@ class MergeRaceBeforeValidate(unittest.TestCase):
         self.assertEqual(validator(github).run(fork_event), 0)
         self.assertEqual(github.statuses, [])
 
-    def _fork_head_lookup_github(self, head_prs):
-        github = FakeGitHub()
-        requests = []
-
-        def get(path, *, paginate=False):
-            requests.append(path)
-            if path.endswith("/commits/abc123/pulls"):
-                return []
-            if "/pulls?" in path:
-                return head_prs
-            if path.endswith("/pulls/17"):
-                return dict(github.pr)
-            raise AssertionError(f"unexpected GitHub request: {path}")
-
-        github.get = get
-        return github, requests
-
-    @staticmethod
-    def _fork_event():
-        return {"workflow_run": {"event": "pull_request", "head_sha": "abc123",
-                                 "pull_requests": [], "head_branch": "feat/x y",
-                                 "head_repository": {"owner": {"login": "forker"}}}}
-
-    def test_fork_pr_resolves_via_head_branch_lookup(self):
-        # BE-30306: empty pull_requests AND empty commit association for a fork head.
-        github, requests = self._fork_head_lookup_github([
-            {"number": 17, "head": {"sha": "abc123"},
-             "base": {"repo": {"full_name": "Comfy-Org/example"}}},
-        ])
-
-        self.assertEqual(validator(github).run(self._fork_event()), 0)
-        self.assertEqual([s[1] for s in github.statuses], ["pending", "success"])
-        self.assertIn("/repos/Comfy-Org/example/pulls?state=open&head=forker%3Afeat%2Fx+y",
-                      requests)
-
-    def test_head_branch_lookup_ignores_stale_sha_and_foreign_base(self):
-        github, _ = self._fork_head_lookup_github([
-            {"number": 17, "head": {"sha": "older"},
-             "base": {"repo": {"full_name": "Comfy-Org/example"}}},
-            {"number": 18, "head": {"sha": "abc123"},
-             "base": {"repo": {"full_name": "someone/else"}}},
-        ])
-
-        self.assertEqual(validator(github).run(self._fork_event()), 1)
-        self.assertEqual([s[1] for s in github.statuses], ["error"])
-
     def test_closed_without_merging_still_fails_closed(self):
         # A closed-but-not-merged PR is genuine ambiguity (abandoned PR, not a merge race):
         # there is no "the result is moot, it already merged" justification to skip silently.
@@ -309,6 +264,216 @@ class MergeRaceBeforeValidate(unittest.TestCase):
 
         self.assertEqual(validator(github).run(two_candidates), 1)
         self.assertEqual([s[1] for s in github.statuses], ["error"])
+
+
+FORK = "forker/example"
+BRANCH = "feat/x y"
+
+
+def fork_pr(number, *, sha="abc123", repo=FORK, ref=BRANCH, base="Comfy-Org/example",
+            state="open", merged_at=None):
+    """One PR object as the pulls list/get endpoints shape it, for the fork fallback."""
+    return {
+        "number": number, "state": state, "merged_at": merged_at,
+        "head": {"sha": sha, "ref": ref, "repo": {"full_name": repo} if repo else None},
+        "base": {"ref": "main", "repo": {"full_name": base}},
+        "body": "## Cost impact\nnone", "labels": [], "changed_files": 0,
+    }
+
+
+def fork_event():
+    return {"workflow_run": {"event": "pull_request", "head_sha": "abc123",
+                             "pull_requests": [], "head_branch": BRANCH,
+                             "head_repository": {"full_name": FORK,
+                                                 "owner": {"login": "forker"}}}}
+
+
+OPEN_LISTING = "/repos/Comfy-Org/example/pulls?state=open&per_page=100"
+BRANCH_LISTING = ("/repos/Comfy-Org/example/pulls?state=all&head=forker%3Afeat%2Fx+y"
+                  "&per_page=100")
+
+
+class OpenPrListingFallback(unittest.TestCase):
+    """BE-30306: a fork run can arrive with empty workflow_run.pull_requests AND an empty
+    commit->PR association. The fallback must read the COMPLETE open-PR list for this repo,
+    because a commit status is keyed by SHA: an open sibling PR at the same commit on another
+    branch shares the status, and resolving only the run's own branch would let whichever
+    run finished last paint the other one green (validate.py review thread r5074945476)."""
+
+    def _github(self, *, assoc=(), listing=(), branch_listing=(), refetch=None):
+        github = FakeGitHub()
+        github.requests = []
+        refetch = refetch or {}
+
+        def get(path, *, paginate=False):
+            github.requests.append((path, paginate))
+            if path.endswith("/commits/abc123/pulls"):
+                return list(assoc) if isinstance(assoc, tuple) else assoc
+            if path == OPEN_LISTING:
+                self.assertTrue(paginate, "the open-PR listing must be read in full")
+                return list(listing) if isinstance(listing, tuple) else listing
+            if path == BRANCH_LISTING:
+                self.assertTrue(paginate)
+                return list(branch_listing) if isinstance(branch_listing, tuple) else branch_listing
+            for number, data in refetch.items():
+                if path.endswith(f"/pulls/{number}"):
+                    return data
+            raise AssertionError(f"unexpected GitHub request: {path}")
+
+        github.get = get
+        return github
+
+    def _run(self, github, event_payload=None):
+        errors = []
+        with mock.patch.object(validate, "error", side_effect=errors.append):
+            rc = validator(github).run(event_payload or fork_event())
+        return rc, errors
+
+    def assertFailedClosed(self, github, rc, errors, fragment):
+        self.assertEqual(rc, 1)
+        self.assertEqual(github.statuses, [("abc123", "error", mock.ANY, True)])
+        self.assertTrue(any(fragment in e for e in errors), errors)
+
+    def test_unique_fork_pr_resolves_from_the_complete_open_listing(self):
+        # Real shape: frontend run 52211116406 / #26137, association empty, one open match.
+        github = self._github(listing=(fork_pr(9, sha="other"), fork_pr(17)),
+                              refetch={17: fork_pr(17)})
+        rc, errors = self._run(github)
+        self.assertEqual((rc, errors), (0, []))
+        self.assertEqual([s[1] for s in github.statuses], ["pending", "success"])
+        self.assertIn((OPEN_LISTING, True), github.requests)
+
+    def test_match_beyond_the_first_page_is_found(self):
+        # gh --paginate concatenates every page; a 30-entry default page would miss #17.
+        listing = tuple(fork_pr(1000 + i, sha=f"s{i}") for i in range(250)) + (fork_pr(17),)
+        github = self._github(listing=listing, refetch={17: fork_pr(17)})
+        self.assertEqual(self._run(github), (0, []))
+
+    def test_same_sha_sibling_on_another_branch_fails_closed(self):
+        for sibling in (fork_pr(18, ref="feat/other"), fork_pr(18, repo="someone/else"),
+                        fork_pr(18, repo="Comfy-Org/example", ref="main-copy")):
+            with self.subTest(sibling=sibling["head"]):
+                github = self._github(listing=(fork_pr(17), sibling),
+                                      refetch={17: fork_pr(17), 18: sibling})
+                rc, errors = self._run(github)
+                self.assertFailedClosed(github, rc, errors, "2 open PRs share head abc123")
+
+    def test_stale_closed_association_does_not_hide_the_open_pr(self):
+        # The association returns only an abandoned PR from the same fork branch and omits
+        # the new open one (review thread r5074945492).
+        stale = fork_pr(16, state="closed")
+        github = self._github(assoc=(stale,), listing=(fork_pr(17),),
+                              refetch={16: stale, 17: fork_pr(17)})
+        rc, errors = self._run(github)
+        self.assertEqual((rc, errors), (0, []))
+        self.assertEqual([s[1] for s in github.statuses], ["pending", "success"])
+
+    def test_stale_closed_association_plus_sibling_still_fails_closed(self):
+        stale = fork_pr(16, state="closed")
+        github = self._github(assoc=(stale,), listing=(fork_pr(17), fork_pr(18, ref="b2")),
+                              refetch={16: stale})
+        rc, errors = self._run(github)
+        self.assertFailedClosed(github, rc, errors, "share head abc123")
+
+    def test_unique_match_from_a_different_fork_or_branch_fails_closed(self):
+        for imposter in (fork_pr(17, repo="someone/else"), fork_pr(17, ref="feat/other"),
+                         fork_pr(17, repo=None), fork_pr(17, base="someone/else")):
+            with self.subTest(head=imposter["head"], base=imposter["base"]):
+                github = self._github(listing=(imposter,), refetch={17: imposter})
+                rc, errors = self._run(github)
+                self.assertFailedClosed(github, rc, errors, "does not come from forker/example")
+
+    def test_event_without_head_identity_fails_closed(self):
+        payload = fork_event()
+        del payload["workflow_run"]["head_repository"]
+        github = self._github(listing=(fork_pr(17),))
+        rc, errors = self._run(github, payload)
+        self.assertFailedClosed(github, rc, errors, "does not name its head repository")
+
+    def test_failed_reads_fail_closed_with_their_own_cause(self):
+        cases = {
+            "association": (dict(assoc=None), "commit->PR association"),
+            "listing": (dict(listing=None), "open-PR listing"),
+            "refetch": (dict(listing=(fork_pr(17),), refetch={17: None}), "re-read PR #17"),
+            "branch": (dict(branch_listing=None), "head-branch PR lookup"),
+        }
+        for name, (kwargs, fragment) in cases.items():
+            with self.subTest(name):
+                github = self._github(**kwargs)
+                rc, errors = self._run(github)
+                self.assertFailedClosed(github, rc, errors, fragment)
+                self.assertFalse(any("found 0" in e for e in errors), errors)
+
+    def test_malformed_bodies_fail_closed_without_raising(self):
+        cases = {
+            "association object": dict(assoc={"message": "x"}),
+            "association item": dict(assoc=("17",)),
+            "listing object": dict(listing={"message": "x"}),
+            "listing item": dict(listing=(fork_pr(9, sha="other"), 17)),
+            "refetch list": dict(listing=(fork_pr(17),), refetch={17: [fork_pr(17)]}),
+            "branch item": dict(branch_listing=("x",)),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                github = self._github(**kwargs)
+                rc, errors = self._run(github)
+                self.assertEqual(rc, 1)
+                self.assertEqual([s[1] for s in github.statuses], ["error"])
+
+    def test_candidate_refetch_returning_a_list_fails_closed(self):
+        github = self._github(assoc=(fork_pr(17),), refetch={17: [fork_pr(17)]})
+        rc, errors = self._run(github)
+        self.assertFailedClosed(github, rc, errors, "Could not read candidate PR #17")
+
+    def test_merged_before_listing_skips_without_a_status(self):
+        # Review thread r5074945482: the open-only lookup could never see the merge race.
+        merged = fork_pr(17, state="closed", merged_at="2026-12-28T10:00:00Z")
+        github = self._github(branch_listing=(fork_pr(12, sha="old", state="closed"), merged))
+        rc, errors = self._run(github)
+        self.assertEqual((rc, errors), (0, []))
+        self.assertEqual(github.statuses, [])
+        self.assertIn((BRANCH_LISTING, True), github.requests)
+
+    def test_closed_unmerged_or_two_matches_on_the_branch_fail_closed(self):
+        merged = fork_pr(17, state="closed", merged_at="2026-12-28T10:00:00Z")
+        for branch_listing in ((fork_pr(17, state="closed"),),
+                               (merged, fork_pr(18, state="closed")),
+                               (fork_pr(17, state="closed", repo="someone/else",
+                                        merged_at="2026-12-28T10:00:00Z"),)):
+            with self.subTest(n=len(branch_listing)):
+                github = self._github(branch_listing=branch_listing)
+                rc, errors = self._run(github)
+                self.assertFailedClosed(github, rc, errors, "found 0 open")
+
+    def test_merge_between_listing_and_refetch_skips_cleanly(self):
+        merged = fork_pr(17, state="closed", merged_at="2026-12-28T10:00:00Z")
+        github = self._github(listing=(fork_pr(17),), refetch={17: merged})
+        self.assertEqual(self._run(github), (0, []))
+        self.assertEqual(github.statuses, [])
+
+    def test_close_or_push_between_listing_and_refetch_fails_closed(self):
+        for moved in (fork_pr(17, state="closed"), fork_pr(17, sha="newer")):
+            with self.subTest(state=moved["state"], sha=moved["head"]["sha"]):
+                github = self._github(listing=(fork_pr(17),), refetch={17: moved})
+                rc, errors = self._run(github)
+                self.assertFailedClosed(github, rc, errors, "while it was being resolved")
+
+
+class GitHubGetPagination(unittest.TestCase):
+    def test_paginated_get_passes_the_flag_and_parses_the_merged_array(self):
+        github = validate.GitHub("Comfy-Org/example")
+        calls = []
+
+        class Proc:
+            returncode, stdout, stderr = 0, '[{"number": 1}, {"number": 2}]', ""
+
+        def run(args, stdin=None):
+            calls.append(args)
+            return Proc()
+
+        github._run = run
+        self.assertEqual(github.get(OPEN_LISTING, paginate=True), [{"number": 1}, {"number": 2}])
+        self.assertEqual(calls, [["--paginate", OPEN_LISTING]])
 
 
 class PendingStatusWriteFailure(unittest.TestCase):
