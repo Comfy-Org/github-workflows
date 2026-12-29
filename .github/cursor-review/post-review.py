@@ -357,8 +357,8 @@ def _as_text(captured) -> str:
     return captured or ""
 
 
-def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.CompletedProcess:
-    """POST the review, keeping the RESPONSE HEADERS (BE-12691).
+def _gh_post_review_once(repo: str, pr_number: str, payload: str) -> subprocess.CompletedProcess:
+    """A single POST attempt, keeping the RESPONSE HEADERS (BE-12691).
 
     `-i` is what makes `Retry-After` / `X-RateLimit-Reset` reachable: `gh api` prints
     only the body by default, and there is no other knob that surfaces a response
@@ -411,6 +411,135 @@ def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.Comple
                 "unknown"
             ),
         )
+
+
+# Bounded retry for a write GitHub's own infrastructure dropped, not one GitHub
+# validated and refused. A clean six-model panel with zero findings has been lost
+# outright to a single transient 502 on the no-findings POST (oploop1144-5): every
+# reviewer job and `Consolidate panel` succeeded, the write never retried, and the
+# round's only artifact was two red checks and nothing on the PR. `gh` itself does not
+# retry a POST (its own backoff only covers idempotent GETs), so this has to.
+POST_REVIEW_MAX_ATTEMPTS = 3
+# Not exponential — a 5xx is GitHub's infrastructure, not a rate limit, so there
+# is no declared window to respect, only "try again shortly."
+POST_REVIEW_RETRY_DELAYS_SECONDS = (5, 15)
+# The attempt count alone does not bound TIME: a hung `gh` costs a full POST timeout
+# plus a landed read per attempt, and the inline path calls this function twice, which
+# overruns the job's `timeout-minutes: 10` and kills it before `write_step_summary`.
+# So no new retry starts once one call has spent this long. Fast 502s never reach it.
+POST_REVIEW_RETRY_BUDGET_SECONDS = 90
+
+
+def _is_retryable_delivery_failure(result: subprocess.CompletedProcess) -> bool:
+    """Whether THIS failure is GitHub's infrastructure, not GitHub's validation.
+
+    True for a 5xx (a 502/503/504 from an edge or proxy in front of the API that
+    served or dropped the request) and for a transport-level failure with no HTTP
+    status at all (a dropped connection, or this script's own `TimeoutExpired`
+    branch) — the same "request may never have been judged" set `post_may_have_landed`
+    already reasons about, minus the 4xx members of `RETRYABLE_4XX_STATUSES`.
+
+    False for every 4xx, including the throttle-shaped ones (403/408/425/429): those
+    already have their own backoff-then-READ in `confirm_landed`/`is_throttle`, and
+    retrying the WRITE under a declared embargo is exactly what escalates a secondary
+    rate limit for the whole App installation. A genuine validation 4xx (422 over a
+    bad inline position, 401, a plain permission 403) must stay red immediately, per
+    AGENTS.md rule 9 ("do not swallow a genuine 4xx") — this function returns False
+    for it precisely because `gh_http_status` reports it in the 400-499 range outside
+    the retryable set.
+    """
+    status = gh_http_status(result)
+    if status is None:
+        return True
+    return 500 <= status < 600
+
+
+def gh_post_review(repo: str, pr_number: str, payload: str) -> subprocess.CompletedProcess:
+    """`_gh_post_review_once`, retried on a 5xx or transport error.
+
+    Checks whether the PREVIOUS attempt actually landed before retrying — a 5xx can be
+    raised on a write GitHub's API committed before the response failed (the same
+    gateway-timeout shape `post_may_have_landed`'s docstring already names), so
+    resending blindly risks a duplicate review this script has no way to undo.
+    `confirm_landed` is the existing byte-identical-body-at-this-SHA check every other
+    failure path already uses; reusing it here costs one bounded read and closes the
+    same race a second way.
+
+    Every caller keeps reading this function's return value exactly as before —
+    `gh_http_status`, `is_throttle`, `is_read_only_token_error`, `post_may_have_landed`
+    and `confirm_landed` all still see a real `gh` result, just possibly from a later
+    attempt. A throttle-shaped 403/429/408/425 is never retried here; it still reaches
+    the caller on the first attempt and takes its existing backoff-then-read path
+    unchanged.
+    """
+    started = time.monotonic()
+    result = _gh_post_review_once(repo, pr_number, payload)
+    attempt = 1
+    earlier_unconfirmed = False
+    while (
+        result.returncode != 0
+        and _is_retryable_delivery_failure(result)
+        and attempt < POST_REVIEW_MAX_ATTEMPTS
+        and time.monotonic() - started < POST_REVIEW_RETRY_BUDGET_SECONDS
+    ):
+        try:
+            request = json.loads(payload)
+        except ValueError:
+            request = {}
+        landed = confirm_landed(
+            result,
+            repo,
+            pr_number,
+            request.get("commit_id") or "",
+            request.get("body") or "",
+        )
+        if landed is True:
+            # Already on the PR under this exact body and commit SHA. Report success
+            # here: leaving it to the caller costs a second read, and if that read
+            # failed a confirmed delivery would be reported lost.
+            print(
+                "Review: the POST errored but this exact review is on the PR — "
+                "treating it as delivered.",
+                file=sys.stderr,
+            )
+            return subprocess.CompletedProcess(
+                args=result.args, returncode=0, stdout=result.stdout, stderr=result.stderr
+            )
+        if landed is None:
+            # Neither present nor confirmed absent: this attempt may still have
+            # landed. A second write now could duplicate a review nobody can un-post,
+            # so stop here and let the caller's fail-closed path report it.
+            earlier_unconfirmed = True
+            break
+        delay = POST_REVIEW_RETRY_DELAYS_SECONDS[
+            min(attempt - 1, len(POST_REVIEW_RETRY_DELAYS_SECONDS) - 1)
+        ]
+        # The read above can itself be slow, so ask again whether the next POST
+        # would still start inside the budget.
+        if time.monotonic() - started + delay >= POST_REVIEW_RETRY_BUDGET_SECONDS:
+            break
+        print(
+            f"Review: POST failed on attempt {attempt}/{POST_REVIEW_MAX_ATTEMPTS} "
+            f"({gh_error_line(result)}) — retrying in {delay}s.",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
+        if time.monotonic() - started >= POST_REVIEW_RETRY_BUDGET_SECONDS:
+            # The sleep overran: the budget is spent, so no further POST starts.
+            break
+        attempt += 1
+        result = _gh_post_review_once(repo, pr_number, payload)
+    if result.returncode != 0 and earlier_unconfirmed:
+        # A later 422 rejects only that retry; it says nothing about the earlier
+        # attempt whose outcome stayed unknown (read by post_may_have_landed).
+        result.earlier_attempt_unconfirmed = True
+    if result.returncode != 0 and attempt > 1:
+        print(
+            f"Review: delivery failed after {attempt} attempts, last status "
+            f"{gh_http_status(result)} ({gh_error_line(result)}).",
+            file=sys.stderr,
+        )
+    return result
 
 
 # The first line `gh -i` writes: `HTTP/2.0 403 Forbidden`, `HTTP/1.1 429 Too Many
@@ -973,6 +1102,8 @@ def post_may_have_landed(result: subprocess.CompletedProcess) -> bool:
     no-inline branch and post_or_degrade used to skip it entirely, which reported
     `posted=false` for a review that was on the PR the whole time (BE-12612).
     """
+    if getattr(result, "earlier_attempt_unconfirmed", False):
+        return True
     status = gh_http_status(result)
     return not (
         status is not None
@@ -1385,7 +1516,9 @@ def post_or_degrade(
     if result.returncode == 0:
         report_posted()
         return True
-    if is_read_only_token_error(result):
+    if is_read_only_token_error(result) and not getattr(
+        result, "earlier_attempt_unconfirmed", False
+    ):
         print(
             f"{context}: token is read-only — writing the review to the job "
             "summary instead of the PR.",
@@ -3320,7 +3453,9 @@ def main():
 
     # A read-only token rejects any write, so the inline-less fallback below
     # would fail the same way — degrade straight to the job summary instead.
-    if is_read_only_token_error(result):
+    if is_read_only_token_error(result) and not getattr(
+        result, "earlier_attempt_unconfirmed", False
+    ):
         print(
             "Review: token is read-only — writing the review to the job "
             "summary instead of the PR.",
@@ -3431,17 +3566,6 @@ def main():
         )
         finish_posted_review()
         return
-    # UNDER A THROTTLE, an UNKNOWN does not reach the fallback at all (BE-12691) — the
-    # branch below declines it — so this line would misreport what happens next. It
-    # stays for every other undecided cause (a 5xx, a dropped connection, a 408/425),
-    # where the fallback still goes out with nothing tagged.
-    if landed is None and not is_throttle(result):
-        print(
-            "Review: could not confirm whether the first POST landed (review list "
-            "unreadable) — posting the fallback with no finding tagged [post-failed].",
-            file=sys.stderr,
-        )
-
     # Fallback: same findings without inline anchors. Typical cause is line
     # numbers that fall outside the diff context — often the model picked
     # a line near the change but not on the change.
@@ -3596,9 +3720,11 @@ def main():
     # The fallback is a SECOND WRITE on the token GitHub just throttled, and the two
     # answers still on the table need opposite treatment (BE-12691). `landed is True`
     # returned above, so this is UNKNOWN or confirmed-ABSENT.
-    if is_throttle(result):
+    if landed is None or is_throttle(result):
         if landed is None:
-            # Fail closed. A throttle can be raised on a request the API went on to
+            # Fail closed. An UNKNOWN (throttled or not: a 502 can follow a committed
+            # write, and the fallback body differs, so its identity check could not
+            # recognise the first review) means a throttle can be raised on a request the API went on to
             # SERVE, the read that would have told us was itself throttled, and a
             # review posted twice cannot be un-posted — so the unverified write is the
             # one thing not to do. The findings still reach the job summary, and
