@@ -316,6 +316,9 @@ class Validator:
         self.validated_base_branch: str | None = None
         self.validated_body: str | None = None
         self.validated_labels: frozenset[str] = frozenset()
+        # Set only when the PR was resolved from the open-PR listing (BE-30306): the fork's
+        # head repo and branch, which finish_pass re-checks against a fresh listing.
+        self.listing_identity: tuple[str, str] | None = None
 
     def _guard_supersession(self) -> bool:
         """Whether this run is still the latest word on the PR. Everything this gate's
@@ -350,6 +353,10 @@ class Validator:
     def finish_pass(self, reason: str, status_desc: str) -> int:
         if not self._guard_supersession():
             return 0
+        if not self._head_still_unique():
+            return self._fail_closed_pre_pr(
+                self.validated_sha, "The open PRs at this commit changed during validation; "
+                "refusing to publish success.", log_message=False)
         summary("## telemetry-cost-contract: ✅ pass")
         summary("")
         summary(reason)
@@ -410,6 +417,11 @@ class Validator:
 
         if not self._guard_supersession():
             return outcome.exit_code
+
+        if outcome.state == "success" and not self._head_still_unique():
+            return self._fail_closed_pre_pr(
+                self.validated_sha, "The open PRs at this commit changed during validation; "
+                "refusing to publish success.", log_message=False)
 
         self.gh.upsert_marker_comment(self.pr_number, "\n".join(body_lines))
 
@@ -599,26 +611,31 @@ class Validator:
     def _resolve_pr(self, event: dict, head_sha: str) -> int | _AlreadyMerged | None:
         """Exactly one open PR, ``_ALREADY_MERGED`` if the commit's one associated PR merged
         before this run could execute, or ``None`` if genuinely ambiguous (zero or multiple
-        candidates with none merged). Same-repo runs carry workflow_run.pull_requests; fork
-        runs do not, so fall back to the commit->PR association (GitHub-owned data either
-        way)."""
+        candidates with none merged) or if any read failed. Same-repo runs carry
+        workflow_run.pull_requests; fork runs do not, so fall back to the commit->PR
+        association, then to the complete open-PR listing at ``head_sha`` (GitHub-owned data
+        every way; no fork checkout)."""
         wr = event.get("workflow_run") or {}
         candidates = [pr.get("number") for pr in (wr.get("pull_requests") or []) if pr.get("number")]
         if not candidates:
-            assoc = self.gh.get(f"/repos/{self.gh.repo}/commits/{head_sha}/pulls") or []
+            assoc = self.gh.get(f"/repos/{self.gh.repo}/commits/{head_sha}/pulls")
+            if not _is_list_of_objects(assoc):
+                error(f"The commit->PR association for {head_sha} could not be read or was "
+                      "malformed. Refusing to publish an ambiguous result.")
+                return None
             candidates = [
                 pr.get("number") for pr in assoc
-                if (pr.get("base") or {}).get("repo", {}).get("full_name") == self.gh.repo
+                if ((pr.get("base") or {}).get("repo") or {}).get("full_name") == self.gh.repo
             ]
 
         open_prs: list[int] = []
         merged_prs: list[int] = []
-        lookup_failed = False
         for number in dict.fromkeys(candidates):
             data = self.gh.get(f"/repos/{self.gh.repo}/pulls/{number}")
-            if not data:
-                lookup_failed = True
-                continue
+            if not isinstance(data, dict) or data.get("state") not in ("open", "closed"):
+                error(f"Could not read candidate PR #{number} for {head_sha}. Refusing to "
+                      "publish an ambiguous result.")
+                return None
             if data.get("state") == "open":
                 open_prs.append(number)
             elif data.get("merged_at"):
@@ -627,16 +644,186 @@ class Validator:
         if len(open_prs) == 1:
             return open_prs[0]
 
-        if not lookup_failed and not open_prs and len(merged_prs) == 1:
+        if not open_prs and len(merged_prs) == 1:
             log(f"PR #{merged_prs[0]} associated with {head_sha} already merged before this "
                 "validate run executed.")
             return _ALREADY_MERGED
 
+        if not open_prs and not merged_prs:
+            # BE-30306: GitHub can leave both the event and the association empty for a fork
+            # head, or return only a stale closed PR from the same fork branch.
+            return self._resolve_by_open_pr_listing(wr, head_sha)
+
         error(f"Expected exactly one open PR associated with {head_sha}, found "
-              f"{len(open_prs)} (event={wr.get('event')}). Refusing to publish an "
-              "ambiguous result.")
+              f"{len(open_prs)} open and {len(merged_prs)} merged (event={wr.get('event')}). "
+              "Refusing to publish an ambiguous result.")
         return None
 
+    def _resolve_by_open_pr_listing(self, wr: dict, head_sha: str) -> int | _AlreadyMerged | None:
+        """Resolve from EVERY open PR in this repo, not only the run's own branch (BE-30306).
+
+        A commit status is keyed by SHA, so any two open PRs at ``head_sha`` share one status
+        and neither can be given a verdict: a fork author could otherwise open a second PR at
+        the same commit and let whichever run finished last paint the other green. So this
+        reads the complete paginated open list, requires exactly one PR at ``head_sha``, and
+        then requires that PR's head to be the fork and branch this workflow_run came from.
+
+        Zero open matches is either genuine ambiguity or the merge race, so a head-branch
+        lookup over ALL states recovers the one-merged-PR case; a closed-unmerged PR is never
+        a reason to skip. Every failed or malformed read fails closed with its own message.
+        """
+        head_repo = (wr.get("head_repository") or {}).get("full_name")
+        head_branch = wr.get("head_branch")
+        if not head_repo or "/" not in head_repo or not head_branch:
+            error(f"No usable open-PR association for {head_sha}, and the workflow_run event "
+                  "does not name its head repository and branch, so a fallback match could "
+                  "not be identity-checked. Refusing to publish an ambiguous result.")
+            return None
+
+        listing = self._read_open_listing()
+        if listing is None:
+            return None
+        at_sha = [pr for pr in listing if pr["head"]["sha"] == head_sha]
+
+        if len(at_sha) > 1:
+            numbers = ", ".join(f"#{pr.get('number')}" for pr in at_sha)
+            error(f"{len(at_sha)} open PRs share head {head_sha} ({numbers}). A commit status "
+                  "cannot distinguish them. Refusing to publish an ambiguous result.")
+            return None
+
+        if at_sha:
+            pr = at_sha[0]
+            number = pr.get("number")
+            if not isinstance(number, int) or not _pr_matches_head(
+                    pr, self.gh.repo, head_sha, head_repo, head_branch):
+                error(f"The only open PR at {head_sha} (#{number}) does not come from "
+                      f"{head_repo}:{head_branch} into {self.gh.repo}. Refusing to publish an "
+                      "ambiguous result.")
+                return None
+            data = self.gh.get(f"/repos/{self.gh.repo}/pulls/{number}")
+            if not isinstance(data, dict):
+                error(f"Could not re-read PR #{number} for {head_sha}. Refusing to publish an "
+                      "ambiguous result.")
+                return None
+            # A merge proves nothing about head_sha unless the PR still sits there: a push
+            # followed by a merge mid-lookup must not read as "head_sha merged" (r5080725362).
+            same_head = _pr_matches_head(data, self.gh.repo, head_sha, head_repo, head_branch)
+            if data.get("state") == "open" and same_head:
+                self.listing_identity = (head_repo, head_branch)
+                return number
+            if data.get("state") != "open" and data.get("merged_at") and same_head:
+                log(f"PR #{number} for {head_sha} merged before this validate run executed.")
+                return _ALREADY_MERGED
+            error(f"PR #{number} closed or moved off {head_sha} while it was being resolved. "
+                  "Refusing to publish an ambiguous result.")
+            return None
+
+        return self._merged_by_head_branch(head_sha, head_repo, head_branch)
+
+    def _merged_by_head_branch(self, head_sha: str, head_repo: str,
+                               head_branch: str) -> _AlreadyMerged | None:
+        """``_ALREADY_MERGED`` iff exactly one PR from ``head_repo:head_branch`` sits at
+        ``head_sha`` and it merged; otherwise ``None``. Reached only when no open PR is at
+        ``head_sha``, so a single merged match cannot be hiding an open sibling."""
+        owner = head_repo.split("/", 1)[0]
+        query = urllib.parse.urlencode(
+            {"state": "all", "head": f"{owner}:{head_branch}", "per_page": 100})
+        prs = self.gh.get(f"/repos/{self.gh.repo}/pulls?{query}", paginate=True)
+        if not _is_pr_listing(prs):
+            error(f"The head-branch PR lookup for {head_repo}:{head_branch} could not be "
+                  "read or was malformed. Refusing to publish an ambiguous result.")
+            return None
+        matches = [pr for pr in prs
+                   if _pr_matches_head(pr, self.gh.repo, head_sha, head_repo, head_branch)]
+        merged = [pr for pr in matches if pr.get("merged_at")]
+        if len(matches) == 1 and len(merged) == 1:
+            log(f"PR #{merged[0].get('number')} for {head_sha} merged before this validate "
+                "run executed.")
+            return _ALREADY_MERGED
+        error(f"Expected exactly one open PR at {head_sha}, found 0 open and "
+              f"{len(merged)} merged of {len(matches)} from {head_repo}:{head_branch}. "
+              "Refusing to publish an ambiguous result.")
+        return None
+
+    def _read_open_listing(self) -> list[dict] | None:
+        """Every open PR in this repo, or ``None`` (after reporting why) when the read failed
+        or ANY entry lacks a PR number or head SHA. A malformed entry is never filtered out:
+        an entry whose SHA is unknown could be the second PR at ``head_sha`` (r5080725341)."""
+        listing = self.gh.get(f"/repos/{self.gh.repo}/pulls?state=open&per_page=100",
+                              paginate=True)
+        if not _is_pr_listing(listing):
+            error(f"The open-PR listing for {self.gh.repo} could not be read or was "
+                  "malformed. Refusing to publish an ambiguous result.")
+            return None
+        return listing
+
+    def _head_still_unique(self) -> bool:
+        """Re-read the open listing immediately before a ``success`` write (r5080725357).
+
+        A commit status is keyed by SHA and outlives the run that wrote it, so a PR opened at
+        ``validated_sha`` after resolution would inherit this run's ``success``. Only PRs
+        resolved from the listing pay for this read; for them, anything other than exactly
+        this PR, still from the same fork branch, at ``validated_sha`` is drift and fails
+        closed. This narrows the window to the gap between this read and the status write;
+        it cannot make the two atomic (see the README's "Status lifetime")."""
+        if self.listing_identity is None:
+            return True
+        head_repo, head_branch = self.listing_identity
+        listing = self._read_open_listing()
+        if listing is None:
+            return False
+        at_sha = [pr for pr in listing if pr["head"]["sha"] == self.validated_sha]
+        if len(at_sha) > 1:
+            numbers = ", ".join(f"#{pr['number']}" for pr in at_sha)
+            error(f"{len(at_sha)} open PRs share head {self.validated_sha} ({numbers}) after "
+                  "validation. A commit status cannot distinguish them. Refusing to publish "
+                  "success.")
+            return False
+        if (len(at_sha) != 1 or at_sha[0]["number"] != self.pr_number
+                or not _pr_matches_head(at_sha[0], self.gh.repo, self.validated_sha,
+                                        head_repo, head_branch)):
+            error(f"PR #{self.pr_number} is no longer the only open PR from "
+                  f"{head_repo}:{head_branch} at {self.validated_sha}. Refusing to publish "
+                  "success.")
+            return False
+        return True
+
+
+def _is_pr_listing(value) -> bool:
+    """A readable PR listing whose every entry carries an integer ``number`` and a
+    non-empty string ``head.sha``, so filtering by SHA can never silently drop an entry."""
+    if not _is_list_of_objects(value):
+        return False
+    for pr in value:
+        number, head = pr.get("number"), pr.get("head")
+        if isinstance(number, bool) or not isinstance(number, int):
+            return False
+        if not isinstance(head, dict) or not isinstance(head.get("sha"), str) or not head["sha"]:
+            return False
+    return True
+
+
+def _is_list_of_objects(value) -> bool:
+    """A readable list response: ``None`` is a failed request, anything else is malformed."""
+    return isinstance(value, list) and all(isinstance(item, dict) for item in value)
+
+
+def _pr_matches_head(pr: dict, base_repo: str, head_sha: str, head_repo: str,
+                     head_branch: str) -> bool:
+    """The PR is based in ``base_repo`` and its head is ``head_repo:head_branch`` at
+    ``head_sha``. A deleted fork (``head.repo`` null) never matches, and neither does any
+    field that is not the expected object, so a malformed entry fails closed, not raises."""
+    head = _obj(pr.get("head"))
+    return (
+        _obj(_obj(pr.get("base")).get("repo")).get("full_name") == base_repo
+        and head.get("sha") == head_sha
+        and head.get("ref") == head_branch
+        and _obj(head.get("repo")).get("full_name") == head_repo
+    )
+
+
+def _obj(value) -> dict:
+    return value if isinstance(value, dict) else {}
 
 def main() -> int:
     repo = os.environ.get("GH_REPO")

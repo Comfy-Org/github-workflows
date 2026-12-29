@@ -50,6 +50,33 @@ protection, a non-`pull_request` trigger).
 it could not reach a verdict. Both are non-success, so a required context still blocks in
 enforce mode and the exit code is unchanged — distinguishable is not the same as permissive —
 but "I could not look" no longer emits the same signal as "you broke it", for a human or for
-a tool reading the status. See
+a tool reading the status.
+
+### Status lifetime
+
+The `Telemetry cost contract` status is a **commit** status. It is keyed by SHA, not by PR,
+and it stays on that SHA until a later write with the same context replaces it. It does not
+expire. Nothing clears it when the PR closes or another PR opens at the same commit. Three
+consequences shape `validate.py`:
+
+- **Every open PR at a SHA shares one status.** The uniqueness check applies to the
+  listing fallback. A fork run resolved from the
+  open-PR listing (BE-30306) needs exactly one listed PR at the head SHA, from the run's own
+  fork and branch. A listing entry with no readable PR number or head SHA fails the run closed.
+  It is never filtered out, because it could be a second PR at the same commit.
+- **The last write wins.** A run whose PR moved on writes no terminal status
+  (`_guard_supersession`). A listing-resolved run re-reads the full open listing just before
+  it writes `success`. If another PR appeared at the SHA, or its own PR left, it writes
+  `error` instead. That narrows the race but does not remove it: GitHub cannot make a read
+  and a status write atomic. Two runs at one SHA finishing within the same few seconds can
+  still settle in either order. The same-repo path, where the event names the PR, does not
+  pay for this listing re-read.
+- **The listing fallback checks the merged head.** In this path a merge skips validation only
+  when the merged PR still has the head SHA, fork and branch being validated. A PR that was
+  pushed and then merged during lookup fails closed, because its merge says nothing about the
+  earlier commit. Event and commit associations use the candidate state and merge time
+  without checking the merged head against the original run.
+
+See
 [`docs/callers/telemetry-cost-contract.md`](../../docs/callers/telemetry-cost-contract.md) for
 the caller setup and rollout.
