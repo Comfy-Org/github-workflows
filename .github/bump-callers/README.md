@@ -188,13 +188,11 @@ run **stale** (has a later commit already touched the watched surface, so *that*
 commit has its own run?), and has the watched surface been **decommissioned**
 (deleted, so pinning callers to this SHA would break every one of them)?
 
-`preflight.sh` is that guard, and every `bump-*-callers.yml` entrypoint runs it —
-except `bump-pr-risk-callers.yml`, which stays on its own inline guard because
-its `paths:` filter carries `:(exclude)` entries a single `WATCHED_ASSETS` string
-cannot express (see the narrowing note below). It used to be an inline copy in
-each entrypoint, and the copies drifted — several skipped on a bare tip
-mismatch, which throws away the only run for a change and freezes every caller,
-and the one that compared content forgot to re-point the pin at the verified tip.
+`preflight.sh` is that guard, and every `bump-*-callers.yml` entrypoint runs it.
+It used to be an inline copy in each entrypoint, and the copies drifted — several
+skipped on a bare tip mismatch, which throws away the only run for a change and
+freezes every caller, and the one that compared content forgot to re-point the
+pin at the verified tip.
 The extracted script deliberately adopts the hardened semantics: exact-refname
 tip parse (a branch literally named `foo/refs/heads/main` matches the ls-remote
 pattern at component boundaries and must not be consumed), `FETCH_HEAD`
