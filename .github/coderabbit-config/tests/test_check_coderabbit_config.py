@@ -439,7 +439,7 @@ class ClosedByOmissionTest(unittest.TestCase):
 
     Upstream used to declare `additionalProperties: false` on seven objects and
     leave 105 more with a `properties` block and no statement about anything else;
-    since #467's refresh it closes all 112 explicitly, so against the vendored
+    since #467's refresh it closes every one explicitly, so against the vendored
     schema jsonschema reports every one of these, and the walk's own bounds are
     tested against `OMISSION_SCHEMA`. CodeRabbit
     strips an unrecognized key in either kind, so both must be reported — and the
@@ -754,6 +754,24 @@ class CapAndBudgetTest(unittest.TestCase):
         self.assertEqual(len(rejecting), 1, msg="the maxLength error was sliced away")
         self.assertIn("path_instructions", rejecting[0][1])
         self.assertIn("error", severities(findings))
+
+    def test_one_unknown_key_per_closed_object_cannot_hide_a_rejecting_error(self):
+        # The same loss with no array to multiply anything: the vendored schema
+        # closes enough single objects that one unknown key in each fills the cap.
+        # The rejecting property is appended last because `iter_errors` walks in
+        # schema order, so every nested stripped error lands ahead of it.
+        def one_unknown_key_each(node):
+            doc = {name: one_unknown_key_each(sub)
+                   for name, sub in node["properties"].items() if "properties" in sub}
+            return {**doc, "bogus": 1}
+
+        schema = json.loads(json.dumps(SCHEMA))
+        schema["properties"]["zz_last"] = {"type": "string", "maxLength": 1}
+        doc = {**one_unknown_key_each(SCHEMA), "zz_last": "too long"}
+        findings, notes = checker.validate(json.dumps(doc), schema)
+        self.assertEqual(len(findings), checker.MAX_FINDINGS)
+        self.assertTrue(any("were dropped" in n for n in notes), msg=f"{notes}")
+        self.assertEqual([f[1] for f in findings if f[0] == "error"], ["zz_last"])
 
     def test_the_rejecting_only_schema_opens_nothing_inside_a_branch(self):
         # Opening a closed object inside `anyOf` would change which documents
@@ -1114,9 +1132,10 @@ class OpennessTest(unittest.TestCase):
         # `overrides[]` items, both closed that way. #467's refresh then closed
         # EVERY object explicitly -- 7 -> 112, 105 -> 0 -- so the walk has no
         # by-omission surface left against this schema; it stays as the guard
-        # for a refresh that drops the keyword again. Bump these deliberately,
-        # never to go green.
-        self.assertEqual(len(explicit), 112)
+        # for a refresh that drops the keyword again. #493's refresh took it
+        # 112 -> 114 with `verify` and `verify.auto_verify`, both closed. Bump
+        # these deliberately, never to go green.
+        self.assertEqual(len(explicit), 114)
         for one in explicit:
             self.assertIs(one.get("additionalProperties"), False, msg=f"{list(one)}")
         self.assertEqual(len(omitted), 0)
@@ -1153,8 +1172,9 @@ class OpennessTest(unittest.TestCase):
         exists to prevent. It needs MAX_FINDINGS *stripped* errors ahead of it
         (one rejecting error among them and the exit code is 1 regardless).
         Until `reviews.auto_approvals.overrides` that could not be assembled
-        against THIS schema; that array is the one exception, and the checker now
-        re-collects rejecting errors in a second pass whenever the cap is hit (see
+        against THIS schema; now the uncapped arrays in 3 can do it, and so can the
+        sheer number of closed objects in 4. The checker re-collects rejecting
+        errors in a second pass whenever the cap is hit, whatever filled it (see
         `CapAndBudgetTest`). The facts below are still asserted rather than
         summarized in a number, so a refresh that adds ANOTHER unbounded source
         names it here — `maxItems` is NOT one of them as a multiplicity bound,
@@ -1218,7 +1238,8 @@ class OpennessTest(unittest.TestCase):
         #    Except the arrays listed here, which declare no `maxItems` at all and
         #    are what the checker's rejecting-only second pass exists for. The
         #    set went 1 -> 9 with #467's refresh, which closed the item objects
-        #    of eight more uncapped arrays.
+        #    of eight more uncapped arrays, and 9 -> 10 with #493's, which
+        #    dropped the 20-item cap on `knowledge_base.linked_repositories`.
         uncapped = {
             "$.properties.reviews.properties.auto_approvals.properties.overrides",
             "$.properties.reviews.properties.path_instructions",
@@ -1229,6 +1250,7 @@ class OpennessTest(unittest.TestCase):
             "$.properties.code_generation.properties.unit_tests.properties.path_instructions",
             "$.properties.issue_enrichment.properties.labeling.properties.labeling_instructions",
             "$.properties.knowledge_base.properties.code_guidelines.properties.filePatterns",
+            "$.properties.knowledge_base.properties.linked_repositories",
         }
         arrays = [x for x in arrays_over_closed if isinstance(x, tuple)]
         self.assertEqual(
@@ -1241,8 +1263,14 @@ class OpennessTest(unittest.TestCase):
             self.assertIn("maxItems", keys, msg=path)
             self.assertLess(keys.index("maxItems"), keys.index("items"), msg=path)
 
-        # 4. What is left is unmultiplied: at most one stripped error each.
-        self.assertLess(len(stripped_false), checker.MAX_FINDINGS, msg=f"{stripped_false}")
+        # 4. What is left is unmultiplied: at most one stripped error each. Until
+        #    #493's refresh that alone kept the total under `MAX_FINDINGS`; adding
+        #    `verify` and `verify.auto_verify` took it 99 -> 101, so one unknown key
+        #    in each closed object now fills the cap with no array involved. The
+        #    second pass is what covers that, and
+        #    `test_one_unknown_key_per_closed_object_cannot_hide_a_rejecting_error`
+        #    is the proof. Pinned exactly so growth is still named here.
+        self.assertEqual(len(stripped_false), 101, msg=f"{stripped_false}")
 
     def test_the_document_root_is_the_explicitly_closed_case(self):
         self.assertIs(SCHEMA.get("additionalProperties"), False)

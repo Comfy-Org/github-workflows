@@ -42,7 +42,7 @@ and both are checked:
 
 * **explicitly**, with `additionalProperties: false`. jsonschema reports these.
   Since #467's refresh that is **every** object that declares `properties` — all
-  **112**, including `reviews`, `chat`, `knowledge_base`, `code_generation` and
+  **114**, including `reviews`, `chat`, `knowledge_base`, `code_generation` and
   every individual tool config (it was seven before). This is what catches a typo
   *inside* an object — `reviews.profil`, `golangci-lint.enabld` — and a key
   upstream has since REMOVED, such as `reviews.tools.github-checks.timeout_ms`.
