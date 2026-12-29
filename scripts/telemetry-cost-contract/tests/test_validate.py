@@ -300,10 +300,16 @@ class OpenPrListingFallback(unittest.TestCase):
     branch shares the status, and resolving only the run's own branch would let whichever
     run finished last paint the other one green (validate.py review thread r5074945476)."""
 
-    def _github(self, *, assoc=(), listing=(), branch_listing=(), refetch=None):
+    _SAME = object()
+
+    def _github(self, *, assoc=(), listing=(), branch_listing=(), refetch=None,
+                relisting=_SAME):
+        """``relisting`` (default: ``listing`` again) answers every open-PR listing read
+        after the first, i.e. the uniqueness recheck immediately before success."""
         github = FakeGitHub()
         github.requests = []
         refetch = refetch or {}
+        listing_reads = []
 
         def get(path, *, paginate=False):
             github.requests.append((path, paginate))
@@ -311,7 +317,9 @@ class OpenPrListingFallback(unittest.TestCase):
                 return list(assoc) if isinstance(assoc, tuple) else assoc
             if path == OPEN_LISTING:
                 self.assertTrue(paginate, "the open-PR listing must be read in full")
-                return list(listing) if isinstance(listing, tuple) else listing
+                answer = listing if not listing_reads or relisting is self._SAME else relisting
+                listing_reads.append(path)
+                return list(answer) if isinstance(answer, tuple) else answer
             if path == BRANCH_LISTING:
                 self.assertTrue(paginate)
                 return list(branch_listing) if isinstance(branch_listing, tuple) else branch_listing
@@ -457,6 +465,114 @@ class OpenPrListingFallback(unittest.TestCase):
                 github = self._github(listing=(fork_pr(17),), refetch={17: moved})
                 rc, errors = self._run(github)
                 self.assertFailedClosed(github, rc, errors, "while it was being resolved")
+
+    # ── review threads r5080725341 / r5080725357 / r5080725362 (head baf891a) ──────────
+
+    MALFORMED_ENTRIES = {
+        "empty head": {"number": 18, "head": {}},
+        "string head": {"number": 18, "head": "invalid"},
+        "missing head": {"number": 18},
+        "null sha": {"number": 18, "head": {"sha": None}},
+        "integer sha": {"number": 18, "head": {"sha": 5}},
+        "empty sha": {"number": 18, "head": {"sha": ""}},
+        "missing number": {"head": {"sha": "other"}},
+        "string number": {"number": "18", "head": {"sha": "other"}},
+        "boolean number": {"number": True, "head": {"sha": "other"}},
+    }
+
+    def test_malformed_listing_entry_fails_closed_instead_of_being_filtered(self):
+        # r5080725341: a valid #17 next to {"number": 18, "head": {}} used to publish
+        # pending + success, because the filter dropped #18 without ever learning its SHA;
+        # a string head raised AttributeError and wrote no status at all.
+        for name, entry in self.MALFORMED_ENTRIES.items():
+            with self.subTest(name):
+                github = self._github(listing=(fork_pr(17), entry), refetch={17: fork_pr(17)})
+                rc, errors = self._run(github)
+                self.assertFailedClosed(github, rc, errors, "open-PR listing")
+
+    def test_malformed_branch_lookup_entry_fails_closed_before_matching(self):
+        merged = fork_pr(17, state="closed", merged_at="2026-12-28T10:00:00Z")
+        for name, entry in self.MALFORMED_ENTRIES.items():
+            with self.subTest(name):
+                github = self._github(branch_listing=(merged, entry))
+                rc, errors = self._run(github)
+                self.assertFailedClosed(github, rc, errors, "head-branch PR lookup")
+
+    def test_non_object_identity_fields_fail_closed_without_raising(self):
+        def mangled(where, value):
+            pr = fork_pr(17)
+            if where == "head.repo":
+                pr["head"]["repo"] = value
+            else:
+                pr["base"] = value if where == "base" else {"ref": "main", "repo": value}
+            return pr
+
+        for where in ("head.repo", "base", "base.repo"):
+            for value in ("forker/example", ["x"], 7):
+                with self.subTest(where=where, value=value):
+                    pr = mangled(where, value)
+                    github = self._github(listing=(pr,), refetch={17: pr})
+                    rc, errors = self._run(github)
+                    self.assertFailedClosed(github, rc, errors, "does not come from")
+
+    def test_merge_at_a_changed_head_during_lookup_fails_closed(self):
+        # r5080725362: #17 moved abc123 -> newer and then merged between the listing and the
+        # re-read. That merge says nothing about abc123, so it is not the merged sentinel.
+        for moved in (fork_pr(17, sha="newer", state="closed",
+                              merged_at="2026-12-28T10:00:00Z"),
+                      fork_pr(17, repo="someone/else", state="closed",
+                              merged_at="2026-12-28T10:00:00Z"),
+                      fork_pr(17, ref="feat/other", state="closed",
+                              merged_at="2026-12-28T10:00:00Z")):
+            with self.subTest(head=moved["head"]):
+                github = self._github(listing=(fork_pr(17),), refetch={17: moved})
+                rc, errors = self._run(github)
+                self.assertFailedClosed(github, rc, errors, "while it was being resolved")
+
+    def test_success_rereads_the_listing_immediately_before_publishing(self):
+        github = self._github(listing=(fork_pr(17),), refetch={17: fork_pr(17)})
+        self.assertEqual(self._run(github), (0, []))
+        reads = [i for i, req in enumerate(github.requests) if req == (OPEN_LISTING, True)]
+        self.assertEqual(len(reads), 2, github.requests)
+        self.assertEqual([s[1] for s in github.statuses], ["pending", "success"])
+
+    def test_late_duplicate_head_fails_closed_instead_of_success(self):
+        # r5080725357: a second PR opened at abc123 after the listing would otherwise inherit
+        # #17's success, because commit statuses are keyed by SHA, not by PR.
+        late = fork_pr(18, repo="someone/else", ref="copy")
+        github = self._github(listing=(fork_pr(17),), relisting=(fork_pr(17), late),
+                              refetch={17: fork_pr(17)})
+        rc, errors = self._run(github)
+        self.assertEqual(rc, 1)
+        self.assertEqual([s[:2] for s in github.statuses],
+                         [("abc123", "pending"), ("abc123", "error")])
+        self.assertTrue(any("2 open PRs share head abc123" in e for e in errors), errors)
+        self.assertEqual(github.deleted_comments, [])
+
+    def test_drift_on_the_recheck_fails_closed(self):
+        cases = {
+            "unreadable": None,
+            "malformed": (fork_pr(17), {"number": 18, "head": {}}),
+            "selected PR gone": (),
+            "selected PR moved": (fork_pr(17, sha="newer"),),
+            "replaced by another PR": (fork_pr(19),),
+            "head identity changed": (fork_pr(17, repo="someone/else"),),
+        }
+        for name, relisting in cases.items():
+            with self.subTest(name):
+                github = self._github(listing=(fork_pr(17),), relisting=relisting,
+                                      refetch={17: fork_pr(17)})
+                rc, errors = self._run(github)
+                self.assertEqual(rc, 1)
+                self.assertEqual([s[1] for s in github.statuses], ["pending", "error"])
+                self.assertTrue(errors, "drift must be reported")
+                self.assertNotIn("success", [s[1] for s in github.statuses])
+
+    def test_event_resolved_pr_does_not_pay_for_a_listing_recheck(self):
+        # The recheck is scoped to the listing fallback; the same-repo path keeps its cost.
+        github = FakeGitHub()
+        self.assertEqual(validator(github).run(event()), 0)
+        self.assertEqual([s[1] for s in github.statuses], ["pending", "success"])
 
 
 class GitHubGetPagination(unittest.TestCase):

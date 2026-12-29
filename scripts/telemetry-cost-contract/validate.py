@@ -316,6 +316,9 @@ class Validator:
         self.validated_base_branch: str | None = None
         self.validated_body: str | None = None
         self.validated_labels: frozenset[str] = frozenset()
+        # Set only when the PR was resolved from the open-PR listing (BE-30306): the fork's
+        # head repo and branch, which finish_pass re-checks against a fresh listing.
+        self.listing_identity: tuple[str, str] | None = None
 
     def _guard_supersession(self) -> bool:
         """Whether this run is still the latest word on the PR. Everything this gate's
@@ -350,6 +353,10 @@ class Validator:
     def finish_pass(self, reason: str, status_desc: str) -> int:
         if not self._guard_supersession():
             return 0
+        if not self._head_still_unique():
+            return self._fail_closed_pre_pr(
+                self.validated_sha, "The open PRs at this commit changed during validation; "
+                "refusing to publish success.", log_message=False)
         summary("## telemetry-cost-contract: ✅ pass")
         summary("")
         summary(reason)
@@ -668,13 +675,10 @@ class Validator:
                   "not be identity-checked. Refusing to publish an ambiguous result.")
             return None
 
-        listing = self.gh.get(f"/repos/{self.gh.repo}/pulls?state=open&per_page=100",
-                              paginate=True)
-        if not _is_list_of_objects(listing):
-            error(f"The open-PR listing for {self.gh.repo} could not be read or was "
-                  "malformed. Refusing to publish an ambiguous result.")
+        listing = self._read_open_listing()
+        if listing is None:
             return None
-        at_sha = [pr for pr in listing if (pr.get("head") or {}).get("sha") == head_sha]
+        at_sha = [pr for pr in listing if pr["head"]["sha"] == head_sha]
 
         if len(at_sha) > 1:
             numbers = ", ".join(f"#{pr.get('number')}" for pr in at_sha)
@@ -696,10 +700,13 @@ class Validator:
                 error(f"Could not re-read PR #{number} for {head_sha}. Refusing to publish an "
                       "ambiguous result.")
                 return None
-            if data.get("state") == "open" and _pr_matches_head(
-                    data, self.gh.repo, head_sha, head_repo, head_branch):
+            # A merge proves nothing about head_sha unless the PR still sits there: a push
+            # followed by a merge mid-lookup must not read as "head_sha merged" (r5080725362).
+            same_head = _pr_matches_head(data, self.gh.repo, head_sha, head_repo, head_branch)
+            if data.get("state") == "open" and same_head:
+                self.listing_identity = (head_repo, head_branch)
                 return number
-            if data.get("state") != "open" and data.get("merged_at"):
+            if data.get("state") != "open" and data.get("merged_at") and same_head:
                 log(f"PR #{number} for {head_sha} merged before this validate run executed.")
                 return _ALREADY_MERGED
             error(f"PR #{number} closed or moved off {head_sha} while it was being resolved. "
@@ -717,7 +724,7 @@ class Validator:
         query = urllib.parse.urlencode(
             {"state": "all", "head": f"{owner}:{head_branch}", "per_page": 100})
         prs = self.gh.get(f"/repos/{self.gh.repo}/pulls?{query}", paginate=True)
-        if not _is_list_of_objects(prs):
+        if not _is_pr_listing(prs):
             error(f"The head-branch PR lookup for {head_repo}:{head_branch} could not be "
                   "read or was malformed. Refusing to publish an ambiguous result.")
             return None
@@ -733,6 +740,63 @@ class Validator:
               "Refusing to publish an ambiguous result.")
         return None
 
+    def _read_open_listing(self) -> list[dict] | None:
+        """Every open PR in this repo, or ``None`` (after reporting why) when the read failed
+        or ANY entry lacks a PR number or head SHA. A malformed entry is never filtered out:
+        an entry whose SHA is unknown could be the second PR at ``head_sha`` (r5080725341)."""
+        listing = self.gh.get(f"/repos/{self.gh.repo}/pulls?state=open&per_page=100",
+                              paginate=True)
+        if not _is_pr_listing(listing):
+            error(f"The open-PR listing for {self.gh.repo} could not be read or was "
+                  "malformed. Refusing to publish an ambiguous result.")
+            return None
+        return listing
+
+    def _head_still_unique(self) -> bool:
+        """Re-read the open listing immediately before a ``success`` write (r5080725357).
+
+        A commit status is keyed by SHA and outlives the run that wrote it, so a PR opened at
+        ``validated_sha`` after resolution would inherit this run's ``success``. Only PRs
+        resolved from the listing pay for this read; for them, anything other than exactly
+        this PR, still from the same fork branch, at ``validated_sha`` is drift and fails
+        closed. This narrows the window to the gap between this read and the status write;
+        it cannot make the two atomic (see the README's "Status lifetime")."""
+        if self.listing_identity is None:
+            return True
+        head_repo, head_branch = self.listing_identity
+        listing = self._read_open_listing()
+        if listing is None:
+            return False
+        at_sha = [pr for pr in listing if pr["head"]["sha"] == self.validated_sha]
+        if len(at_sha) > 1:
+            numbers = ", ".join(f"#{pr['number']}" for pr in at_sha)
+            error(f"{len(at_sha)} open PRs share head {self.validated_sha} ({numbers}) after "
+                  "validation. A commit status cannot distinguish them. Refusing to publish "
+                  "success.")
+            return False
+        if (len(at_sha) != 1 or at_sha[0]["number"] != self.pr_number
+                or not _pr_matches_head(at_sha[0], self.gh.repo, self.validated_sha,
+                                        head_repo, head_branch)):
+            error(f"PR #{self.pr_number} is no longer the only open PR from "
+                  f"{head_repo}:{head_branch} at {self.validated_sha}. Refusing to publish "
+                  "success.")
+            return False
+        return True
+
+
+def _is_pr_listing(value) -> bool:
+    """A readable PR listing whose every entry carries an integer ``number`` and a
+    non-empty string ``head.sha``, so filtering by SHA can never silently drop an entry."""
+    if not _is_list_of_objects(value):
+        return False
+    for pr in value:
+        number, head = pr.get("number"), pr.get("head")
+        if isinstance(number, bool) or not isinstance(number, int):
+            return False
+        if not isinstance(head, dict) or not isinstance(head.get("sha"), str) or not head["sha"]:
+            return False
+    return True
+
 
 def _is_list_of_objects(value) -> bool:
     """A readable list response: ``None`` is a failed request, anything else is malformed."""
@@ -742,14 +806,19 @@ def _is_list_of_objects(value) -> bool:
 def _pr_matches_head(pr: dict, base_repo: str, head_sha: str, head_repo: str,
                      head_branch: str) -> bool:
     """The PR is based in ``base_repo`` and its head is ``head_repo:head_branch`` at
-    ``head_sha``. A deleted fork (``head.repo`` null) never matches."""
-    head = pr.get("head") or {}
+    ``head_sha``. A deleted fork (``head.repo`` null) never matches, and neither does any
+    field that is not the expected object, so a malformed entry fails closed, not raises."""
+    head = _obj(pr.get("head"))
     return (
-        ((pr.get("base") or {}).get("repo") or {}).get("full_name") == base_repo
+        _obj(_obj(pr.get("base")).get("repo")).get("full_name") == base_repo
         and head.get("sha") == head_sha
         and head.get("ref") == head_branch
-        and ((head.get("repo") or {}).get("full_name")) == head_repo
+        and _obj(head.get("repo")).get("full_name") == head_repo
     )
+
+
+def _obj(value) -> dict:
+    return value if isinstance(value, dict) else {}
 
 def main() -> int:
     repo = os.environ.get("GH_REPO")
