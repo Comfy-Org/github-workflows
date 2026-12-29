@@ -418,6 +418,11 @@ class Validator:
         if not self._guard_supersession():
             return outcome.exit_code
 
+        if outcome.state == "success" and not self._head_still_unique():
+            return self._fail_closed_pre_pr(
+                self.validated_sha, "The open PRs at this commit changed during validation; "
+                "refusing to publish success.", log_message=False)
+
         self.gh.upsert_marker_comment(self.pr_number, "\n".join(body_lines))
 
         summary(f"## telemetry-cost-contract: {outcome.verdict}")
@@ -627,7 +632,7 @@ class Validator:
         merged_prs: list[int] = []
         for number in dict.fromkeys(candidates):
             data = self.gh.get(f"/repos/{self.gh.repo}/pulls/{number}")
-            if not isinstance(data, dict):
+            if not isinstance(data, dict) or data.get("state") not in ("open", "closed"):
                 error(f"Could not read candidate PR #{number} for {head_sha}. Refusing to "
                       "publish an ambiguous result.")
                 return None

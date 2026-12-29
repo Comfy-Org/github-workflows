@@ -59,8 +59,8 @@ and it stays on that SHA until a later write with the same context replaces it. 
 expire. Nothing clears it when the PR closes or another PR opens at the same commit. Three
 consequences shape `validate.py`:
 
-- **Every open PR at a SHA shares one status.** So the validator gives no verdict when it
-  cannot prove that exactly one open PR sits at the commit. A fork run resolved from the
+- **Every open PR at a SHA shares one status.** The uniqueness check applies to the
+  listing fallback. A fork run resolved from the
   open-PR listing (BE-30306) needs exactly one listed PR at the head SHA, from the run's own
   fork and branch. A listing entry with no readable PR number or head SHA fails the run closed.
   It is never filtered out, because it could be a second PR at the same commit.
@@ -71,10 +71,11 @@ consequences shape `validate.py`:
   and a status write atomic. Two runs at one SHA finishing within the same few seconds can
   still settle in either order. The same-repo path, where the event names the PR, does not
   pay for this listing re-read.
-- **A merge only skips for the exact head.** A merged PR ends the run without a status only
+- **The listing fallback checks the merged head.** In this path a merge skips validation only
   when the merged PR still has the head SHA, fork and branch being validated. A PR that was
   pushed and then merged during lookup fails closed, because its merge says nothing about the
-  earlier commit.
+  earlier commit. Event and commit associations use the candidate state and merge time
+  without checking the merged head against the original run.
 
 See
 [`docs/callers/telemetry-cost-contract.md`](../../docs/callers/telemetry-cost-contract.md) for

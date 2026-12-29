@@ -536,6 +536,28 @@ class OpenPrListingFallback(unittest.TestCase):
         self.assertEqual(len(reads), 2, github.requests)
         self.assertEqual([s[1] for s in github.statuses], ["pending", "success"])
 
+    def test_warn_only_success_rechecks_listing_before_comment_or_status(self):
+        pr = dict(fork_pr(17), body="")
+        for listing, expected in [((pr,), "success"), ((pr, fork_pr(18)), "error")]:
+            with self.subTest(expected=expected):
+                github = self._github(listing=(pr,), relisting=listing, refetch={17: pr})
+                github.pr = pr
+                github._changed_files = [{"filename": "app.py", "patch": "+posthog.capture()"}]
+                gate = validator(github)
+                gate.enforce = gate.soft_fail = False
+                self.assertEqual(gate.run(fork_event()), int(expected == "error"))
+                self.assertEqual([s[1] for s in github.statuses], ["pending", expected])
+                self.assertEqual(len(github.upserted_comments), int(expected == "success"))
+
+    def test_unreadable_candidate_state_cannot_fall_through_to_listing(self):
+        for candidate in ({}, {"state": "unknown"}, {"state": []}):
+            with self.subTest(candidate=candidate):
+                github = self._github(assoc=(fork_pr(18),), listing=(fork_pr(17),),
+                                      refetch={18: candidate, 17: fork_pr(17)})
+                rc, errors = self._run(github)
+                self.assertFailedClosed(github, rc, errors, "Could not read candidate PR #18")
+                self.assertNotIn((OPEN_LISTING, True), github.requests)
+
     def test_late_duplicate_head_fails_closed_instead_of_success(self):
         # r5080725357: a second PR opened at abc123 after the listing would otherwise inherit
         # #17's success, because commit statuses are keyed by SHA, not by PR.
